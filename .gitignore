@@ -1,0 +1,9 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+*.o
+
+test
+
+**/.DS_Store
+deps
