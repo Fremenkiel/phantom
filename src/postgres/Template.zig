@@ -88,14 +88,14 @@ test "Template: init" {
     defer template.deinit();
 }
 
-test "Postgres: spawn" {
+test "Template: spawn" {
     const allocator = testing.allocator;
     const io = testing.io;
 
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    const dest_path = try allocator.print(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
     var template = try Template.init(allocator, io, "./test/postgres/template.db", dest_path);
@@ -105,47 +105,48 @@ test "Postgres: spawn" {
     defer instance.deinit();
 }
 
-test "Postgres: spawn and kill" {
+test "Template: spawn and kill" {
     const allocator = testing.allocator;
     const io = testing.io;
 
     const tmp_dir = testing.tmpDir(.{});
 
-    const dest_path = try allocator.print(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
     var template = try Template.init(allocator, io, "./test/postgres/template.db", dest_path);
     defer template.deinit();
 
-    const instance = try template.spawn(.{});
-    defer instance.deinit();
-
-    const socket_path = try Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator);
-    defer allocator.free(socket_path);
-
-    try createTable(allocator, io, socket_path);
-
     for (0..99) |_| {
-        try instance.kill(.TERM);
-        try instance.spawn(.{});
+        const instance = try template.spawn(.{});
+        defer instance.deinit();
+
+        const socket_path = try Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator);
+        defer allocator.free(socket_path);
+
+        try createTable(allocator, io, socket_path);
 
         try insertRow(allocator, io, socket_path);
+
+        const count = try selectCount(allocator, io, socket_path);
+        defer allocator.free(count);
+
+        try testing.expectEqualSlices(u8, "1\n", count);
+
+        try instance.kill(.TERM);
+
+        try testing.expectError(error.PsqlExecutionFailed, insertRow(allocator, io, socket_path));
     }
-
-    const count = try selectCount(allocator, io, socket_path);
-    defer allocator.free(count);
-
-    try testing.expectEqualSlices(u8, "99\n", count);
 }
 
-test "Postgres: spawn multiple processes" {
+test "Template: spawn multiple processes" {
     const allocator = testing.allocator;
     const io = testing.io;
 
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    const dest_path = try allocator.print(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
     var template = try Template.init(allocator, io, "./test/postgres/template.db", dest_path);
@@ -175,7 +176,6 @@ fn createTable(allocator: Allocator, io: Io, socket: []const u8) !void {
     }
 
     if (pg_result.term != .exited or pg_result.term.exited != 0 or pg_result.stderr.len > 0) {
-        std.debug.print("Error: PSQL create failed: {s}\n", .{pg_result.stderr});
         return error.PsqlExecutionFailed;
     }
 }
@@ -197,7 +197,6 @@ fn insertRow(allocator: Allocator, io: Io, socket: []const u8) !void {
     }
 
     if (pg_result.term != .exited or pg_result.term.exited != 0 or pg_result.stderr.len > 0) {
-        std.debug.print("Error: PSQL create failed: {s}\n", .{pg_result.stderr});
         return error.PsqlExecutionFailed;
     }
 }
@@ -219,7 +218,6 @@ fn selectCount(allocator: Allocator, io: Io, socket: []const u8) ![]u8 {
     }
 
     if (pg_result.term != .exited or pg_result.term.exited != 0 or pg_result.stderr.len > 0) {
-        std.debug.print("Error: unable to select pg data: {s}\n", .{pg_result.stderr});
         return error.PgSelectError;
     }
 

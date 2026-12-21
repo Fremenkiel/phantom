@@ -4,22 +4,23 @@ const Allocator = std.mem.Allocator;
 const fmt = std.fmt;
 
 const phantom = @import("phantom");
-const Phantom = phantom.Phantom;
 
 pub fn run(allocator: Allocator, io: Io) !void {
-    var database = try Phantom.init(allocator, io, "./test/template.db", "/tmp", .{});
-    defer database.deinit();
+    var template = try phantom.PostgresTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp");
+    defer template.deinit();
+
+    const instance = try template.spawn(.{});
+    defer instance.deinit();
 
     {
-        try database.spawn();
-
         var pg_argv = [_][]const u8{
             "psql",
-            "-h", database.socket_path,
+            "-h", instance.socket_path,
             "-U", "postgres",
             "-q", "-t", "-A", // Formatting
             "-c", "CREATE TABLE users(id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR(255) NOT NULL);",
         };
+
         const pg_result = try std.process.run(allocator, io, .{ 
             .argv = &pg_argv,
         });
@@ -34,18 +35,15 @@ pub fn run(allocator: Allocator, io: Io) !void {
         }
     }
 
-    try database.kill(.TERM);
-
     {
-        try database.spawn();
-
         var pg_argv = [_][]const u8{
             "psql",
-            "-h", database.socket_path,
+            "-h", instance.socket_path,
             "-U", "postgres",
             "-q", "-t", "-A", // Formatting
             "-c", "INSERT INTO users (name) VALUES ('kevin');",
         };
+
         const pg_result = try std.process.run(allocator, io, .{ 
             .argv = &pg_argv,
         });

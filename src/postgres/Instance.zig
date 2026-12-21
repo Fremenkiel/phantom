@@ -33,25 +33,14 @@ const Status = enum(u8) {
     Failed
 };
 
-const LogLevel = struct {
-    debug: log.Level = .debug,
-    info: log.Level = .info,
-    notice: log.Level = .warn,
-    warning: log.Level = .warn,
-    err: log.Level = .err,
-    log: log.Level = .info,
-    fatal: log.Level = .err,
-    panic: ?log.Level = null,
-};
-
 pub const Options = struct { 
-    log_level: LogLevel = .{},
+    log_level: log.Level = .info,
 };
 
 allocator: Allocator,
 io: Io,
 
-log_level: LogLevel,
+log_level: log.Level,
 
 child: ?process.Child = null,
 mutex: Io.Mutex = .init,
@@ -84,7 +73,7 @@ pub fn init(allocator: Allocator, io: Io, source_path: []const u8, dest_path: []
 
     const cwd = Dir.cwd();
 
-    const sub_dir = TmpDir.init(io, dest_path) catch { return Error.CreateDirError; };
+    var sub_dir = TmpDir.init(io, dest_path) catch { return Error.CreateDirError; };
     errdefer sub_dir.deinit();
 
     reflink.copyOnWrite(cwd, source_path, sub_dir.dir, "data", io, .{}) catch { return Error.FileCopyError; };
@@ -112,25 +101,28 @@ pub fn init(allocator: Allocator, io: Io, source_path: []const u8, dest_path: []
     return instance;
 }
 
-pub fn deinit(self: *@This()) void {
-    if (self.status == .Running) {
-        self.kill(.TERM) catch |err| {
-            // Assuming process is already killed
-            if (err == KillError.ProcessNotFound) {
-                self.status = .Stopped;
-                return;
-            }
+pub fn deinit(i: *Instance) void {
+    if (i.status == .Running) 
+        i.kill(.TERM) catch |err| if (err != KillError.ProcessNotFound) @panic("unable to kill process");
 
-            @panic("unable to kill process");
-        };
+    i.status = .Stopped;
+
+    if (i.stderr_future) |*stderr_future| {
+        stderr_future.cancel(i.io);
+        i.stderr_future = null;
     }
 
-    self.allocator.free(self.data_path);
-    self.allocator.free(self.socket_path);
+    if (i.monitor_future) |*monitor_future| {
+        monitor_future.cancel(i.io);
+        i.monitor_future = null;
+    }
 
-    self.sub_dir.deinit();
+    i.allocator.free(i.data_path);
+    i.allocator.free(i.socket_path);
 
-    self.allocator.destroy(self);
+    i.sub_dir.deinit();
+
+    i.allocator.destroy(i);
 }
 
 pub const SpawnError = error{
@@ -139,36 +131,41 @@ UnexpectedStatus,
 UnexpectedError,
 } || process.SpawnError || Io.ConcurrentError || WaitUntilReadyError;
 
-pub fn spawn(self: *@This()) SpawnError!void {
-    if (self.child != null) return SpawnError.ProcessAlreadyExist;
-    if (self.status == .Running) return SpawnError.UnexpectedStatus;
+pub fn spawn(i: *Instance) SpawnError!void {
+    if (i.child != null) return SpawnError.ProcessAlreadyExist;
+    if (i.status == .Running) return SpawnError.UnexpectedStatus;
 
-    const argv = &[_][]const u8{ "postgres", "-D", self.data_path, "-k", "./sock", "-c", "listen_addresses=", };
+    const argv = &[_][]const u8{ "postgres", "-D", i.data_path, "-k", "./sock", "-c", "listen_addresses=", };
 
-    self.child = try process.spawn(self.io, .{
+    i.child = try process.spawn(i.io, .{
         .argv = argv,
         .stdout = .ignore,
         .stderr = .pipe,
     });
 
-    self.status = .Running;
-    self.term_result = null;
-    self.wait_err = null;
+    i.status = .Running;
+    errdefer i.status = .Failed;
 
-    self.ready_event.reset();
-    self.exited_event.reset();
+    i.term_result = null;
+    i.wait_err = null;
 
-    self.stderr_future = try self.io.concurrent(drainStderr, .{self});
-    self.monitor_future = try self.io.concurrent(monitorLoop, .{self});
+    i.ready_event.reset();
+    i.exited_event.reset();
 
-    try self.waitUntilReady();
+    i.stderr_future = try i.io.concurrent(drainStderr, .{i});
+    errdefer i.stderr_future.?.cancel(i.io);
+
+    i.monitor_future = try i.io.concurrent(monitorLoop, .{i});
+    errdefer i.monitor_future.?.cancel(i.io);
+
+    try i.waitUntilReady();
 }
 
-fn drainStderr(self: *@This()) void {
-    if (self.child == null) return;
+fn drainStderr(i: *Instance) void {
+    if (i.child == null) return;
 
     var buffer: [1024]u8 = undefined;
-    var reader = self.child.?.stderr.?.reader(self.io, &buffer);
+    var reader = i.child.?.stderr.?.reader(i.io, &buffer);
     var r = &reader.interface;
 
     while (true) {
@@ -183,50 +180,53 @@ fn drainStderr(self: *@This()) void {
         const line = maybe_line orelse break;
 
         // ensure fatal entries are logged to the user
-        const msg = parseLoggedMessage(line, self.log_level) catch break;
+        const msg = parseLoggedMessage(line) catch |err| {
+            log.err("parse failed: {t}", .{err});
+            break;
+        };
 
         const log_args = .{ msg.timestamp, msg.timezone, msg.pid, msg.message };
 
         switch (msg.severity) {
-            .debug => log.debug(log_fmt, log_args),
-            .info => log.info(log_fmt, log_args),
-            .warn => log.warn(log_fmt, log_args),
+            .debug => if (i.log_level == .debug) log.debug(log_fmt, log_args),
+            .info => if (i.log_level == .info or i.log_level == .debug) log.info(log_fmt, log_args),
+            .warn => if (i.log_level != .err) log.warn(log_fmt, log_args),
             .err => log.err(log_fmt, log_args),
         }
 
-        if (!self.ready_event.isSet()) {
+        if (!i.ready_event.isSet()) {
             if (std.mem.indexOf(u8, line, pg_ready_str) != null) {
-                self.ready_event.set(self.io);
+                i.ready_event.set(i.io);
             }
         }
     }
 }
 
-fn monitorLoop(self: *@This()) void {
-    if (self.child == null) return;
-    const term_or_err = self.child.?.wait(self.io);
+fn monitorLoop(i: *Instance) void {
+    if (i.child == null) return;
+    const term_or_err = i.child.?.wait(i.io);
 
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
+    i.mutex.lockUncancelable(i.io);
+    defer i.mutex.unlock(i.io);
 
     if (term_or_err) |term| {
-        self.status = .Terminated;
-        self.term_result = term;
+        i.status = .Terminated;
+        i.term_result = term;
     } else |err| {
-        self.status = .Failed;
-        self.wait_err = err;
+        i.status = .Failed;
+        i.wait_err = err;
     }
 
-    self.exited_event.set(self.io);
-    self.ready_event.set(self.io);
+    i.exited_event.set(i.io);
+    i.ready_event.set(i.io);
 }
 
 pub const WaitUntilReadyError = error{
 ReadinessTimeout,
 } || CheckHealthError || Io.Cancelable;
 
-fn waitUntilReady(self: *@This()) WaitUntilReadyError!void {
-    if (self.child == null) return WaitUntilReadyError.ProcessNotRunning;
+fn waitUntilReady(i: *Instance) WaitUntilReadyError!void {
+    if (i.child == null) return WaitUntilReadyError.ProcessNotRunning;
 
     const Result = union(enum) {
         ready: Io.Cancelable!void,
@@ -234,12 +234,12 @@ fn waitUntilReady(self: *@This()) WaitUntilReadyError!void {
     };
 
     var results: [2]Result = undefined;
-    var select = Io.Select(Result).init(self.io, &results);
+    var select = Io.Select(Result).init(i.io, &results);
 
     defer select.cancelDiscard();
 
-    select.async(.ready, Io.Event.wait, .{ &self.ready_event, self.io });
-    select.async(.timeout, Io.sleep, .{ self.io, Io.Duration.fromMilliseconds(ready_timeout_ms), .awake });
+    select.async(.ready, Io.Event.wait, .{ &i.ready_event, i.io });
+    select.async(.timeout, Io.sleep, .{ i.io, Io.Duration.fromMilliseconds(ready_timeout_ms), .awake });
 
     const result = try select.await();
 
@@ -253,7 +253,7 @@ fn waitUntilReady(self: *@This()) WaitUntilReadyError!void {
         },
     }
 
-    try self.checkHealth();
+    try i.checkHealth();
 }
 
 pub const CheckHealthError = error{
@@ -264,18 +264,18 @@ ProcessNotRunning,
 ProcessNotReady
 } || process.Child.WaitError;
 
-pub fn checkHealth(self: *@This()) CheckHealthError!void {
-    if (self.child == null) return CheckHealthError.ProcessNotRunning;
+pub fn checkHealth(i: *Instance) CheckHealthError!void {
+    if (i.child == null) return CheckHealthError.ProcessNotRunning;
 
-    if (!self.ready_event.isSet()) return CheckHealthError.ProcessNotReady;
+    if (!i.ready_event.isSet()) return CheckHealthError.ProcessNotReady;
 
-    try self.mutex.lock(self.io);
-    defer self.mutex.unlock(self.io);
+    try i.mutex.lock(i.io);
+    defer i.mutex.unlock(i.io);
 
-    if (self.status == .Stopped) return;
-    if (self.wait_err) |err| return err;
+    if (i.status == .Stopped) return;
+    if (i.wait_err) |err| return err;
 
-    if (self.term_result) |term| {
+    if (i.term_result) |term| {
         switch (term) {
             .exited => |code| {
                 log.err("Postgres exited unexpectedly with code {d}", .{code});
@@ -299,16 +299,16 @@ Canceled,
 UnexpectedError,
 };
 
-pub fn kill(self: *@This(), sig: posix.SIG) KillError!void {
-    if (self.child == null) return KillError.ProcessNotRunning;
-    if (self.child.?.id == null) return KillError.ProcessNotRunning;
+pub fn kill(i: *Instance, sig: posix.SIG) KillError!void {
+    if (i.child == null) return KillError.ProcessNotRunning;
+    if (i.child.?.id == null) return KillError.ProcessNotRunning;
 
     {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        i.mutex.lockUncancelable(i.io);
+        defer i.mutex.unlock(i.io);
 
-        if (self.status == .Running)  {
-            posix.kill(self.child.?.id.?, sig) catch |err| return switch (err) {
+        if (i.status == .Running)  {
+            posix.kill(i.child.?.id.?, sig) catch |err| return switch (err) {
                 posix.KillError.PermissionDenied => KillError.PermissionDenied,
                 posix.KillError.ProcessNotFound => KillError.ProcessNotFound,
                 else => KillError.UnexpectedError,
@@ -316,17 +316,17 @@ pub fn kill(self: *@This(), sig: posix.SIG) KillError!void {
         }
     }
 
-    if (self.monitor_future) |*fut| {
-        fut.await(self.io);
-        self.monitor_future = null;
+    if (i.monitor_future) |*fut| {
+        fut.await(i.io);
+        i.monitor_future = null;
     }
 
-    if (self.stderr_future) |*fut| {
-        fut.await(self.io);
-        self.stderr_future = null;
+    if (i.stderr_future) |*fut| {
+        fut.await(i.io);
+        i.stderr_future = null;
     }
 
-    self.child = null;
+    i.child = null;
 }
 
 const LogMessage = struct {
@@ -343,7 +343,7 @@ InvalidSeverity,
 
 // assuming standard logging prefix ('%m [%p] ').
 // 2026-11-13 04:07:13.091 UTC [31011] FATAL:  empty password returned by client
-fn parseLoggedMessage(line: []const u8, log_level: LogLevel) ParseLoggedMessageError!LogMessage {
+fn parseLoggedMessage(line: []const u8) ParseLoggedMessageError!LogMessage {
     assert(line.len > 0);
 
     var reader = Io.Reader.fixed(line);
@@ -389,14 +389,14 @@ fn parseLoggedMessage(line: []const u8, log_level: LogLevel) ParseLoggedMessageE
         .timezone = timezone,
         .pid = pid,
         .severity = switch (severity[0]) {
-            'D' => log_level.debug,
-            'I' => log_level.info,
-            'L' => log_level.log,
-            'W' => log_level.warning,
-            'N' => log_level.notice,
-            'E' => log_level.err,
-            'F' => log_level.fatal,
-            'P' => if (log_level.panic) |p| p else @panic(msg),
+            'D' => .debug,  // debug
+            'I' => .info,   // information
+            'L' => .info,   // log
+            'W' => .warn,   // warning
+            'N' => .warn,   // notice
+            'E' => .err,    // error
+            'F' => .err,    // fatal
+            'P' => @panic(msg),
             else => return ParseLoggedMessageError.InvalidSeverity,
         },
         .message = msg,
@@ -405,14 +405,14 @@ fn parseLoggedMessage(line: []const u8, log_level: LogLevel) ParseLoggedMessageE
 
 const testing = std.testing;
 
-test "Postgres: init" {
+test "Instance: init" {
     const allocator = testing.allocator;
     const io = testing.io;
 
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    const dest_path = try allocator.print(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
     var instance = try Instance.init(allocator, io, "./test/postgres/template.db", dest_path, .{});
@@ -423,13 +423,13 @@ test "Postgres: init" {
     defer data_file.close(io);
 }
 
-test "Postgres: spawn and kill" {
+test "Instance: spawn and kill" {
     const allocator = testing.allocator;
     const io = testing.io;
 
     const tmp_dir = testing.tmpDir(.{});
 
-    const dest_path = try allocator.print(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
     var instance = try Instance.init(allocator, io, "./test/postgres/template.db", dest_path, .{});
@@ -453,14 +453,14 @@ test "Postgres: spawn and kill" {
     try testing.expectEqualSlices(u8, "99\n", count);
 }
 
-test "Postgres: spawn multiple processes" {
+test "Instance: spawn multiple processes" {
     const allocator = testing.allocator;
     const io = testing.io;
 
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    const dest_path = try allocator.print(allocator, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
     var instance = try Instance.init(allocator, io, "./test/postgres/template.db", dest_path, .{});
@@ -538,150 +538,91 @@ fn selectCount(allocator: Allocator, io: Io, socket: []const u8) ![]u8 {
     return try allocator.dupe(u8, pg_result.stdout);
 }
 
-test "Postgres: parse logged message" {
-    {
-        const line = "2026-11-13 06:26:57.867 EET [35362] DEBUG1:  test message";
+test "Instance: parse logged message PANIC" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const child_marker = "PHANTOM_POSTGRES_PANIC_TEST";
+    const message = "we all got to panic";
 
-        const msg = try parseLoggedMessage(line, .{});
+    var environ = try testing.environ.createMap(allocator);
+    defer environ.deinit();
 
-        try testing.expectEqual(.debug, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "EET", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "test message", msg.message);
+    if (environ.get(child_marker) != null) {
+        _ = try parseLoggedMessage("2026-11-13 06:26:57.867 EET [35362] PANIC:  " ++ message);
+        return error.ExpectedPanic;
     }
+    try environ.put(child_marker, "1");
 
-    {
-        const line = "2026-11-13 06:26:57.867 EET [35362] DEBUG2:  test message";
+    const executable = try process.executablePathAlloc(io, allocator);
+    defer allocator.free(executable);
 
-        const msg = try parseLoggedMessage(line, .{});
+    // Run only this test in the child using Zig's test-runner protocol.
+    const test_index: u32 = for (builtin.test_functions, 0..) |test_fn, index| {
+        if (mem.endsWith(u8, test_fn.name, ".Instance: parse logged message PANIC")) {
+            break @intCast(index);
+        }
+    } else unreachable;
 
-        try testing.expectEqual(.debug, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "EET", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "test message", msg.message);
+    var child = try process.spawn(io, .{
+        .argv = &.{ executable, "--listen=-" },
+        .environ_map = &environ,
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+
+    var request: [12]u8 = undefined;
+    mem.writeInt(u32, request[0..4], @intFromEnum(std.zig.Client.Message.Tag.run_test), .little);
+    mem.writeInt(u32, request[4..8], @sizeOf(u32), .little);
+    mem.writeInt(u32, request[8..12], test_index, .little);
+    try child.stdin.?.writeStreamingAll(io, &request);
+    child.stdin.?.close(io);
+    child.stdin = null;
+
+    var buffer: [1024]u8 = undefined;
+    var reader = child.stderr.?.reader(io, &buffer);
+    const stderr = try reader.interface.allocRemaining(allocator, .limited(1024 * 1024));
+    defer allocator.free(stderr);
+
+    const term = try child.wait(io);
+    switch (term) {
+        .signal => |signal| try testing.expectEqual(posix.SIG.ABRT, signal),
+        .exited => |code| try testing.expect(code != 0),
+        else => return error.UnexpectedTermination,
     }
+    try testing.expect(mem.indexOf(u8, stderr, "panic: " ++ message) != null);
+}
 
-    {
-        const line = "2026-11-13 06:26:57.867 EET [35362] DEBUG3:  test message";
+test "Instance: parse logged message" {
+    // PANIC is covered separately because it terminates the process.
+    const levels = .{
+        .{ "DEBUG1", log.Level.debug },
+        .{ "DEBUG2", log.Level.debug },
+        .{ "DEBUG3", log.Level.debug },
+        .{ "DEBUG4", log.Level.debug },
+        .{ "DEBUG5", log.Level.debug },
+        .{ "INFO", log.Level.info },
+        .{ "LOG", log.Level.info },
+        .{ "NOTICE", log.Level.warn },
+        .{ "WARNING", log.Level.warn },
+        .{ "ERROR", log.Level.err },
+        .{ "FATAL", log.Level.err },
+    };
 
-        const msg = try parseLoggedMessage(line, .{});
+    inline for (levels) |level| {
+        inline for (.{ "EET", "UTC" }) |timezone| {
+            inline for (.{ " ", "  ", "\t", " \t " }) |whitespace| {
+                const line = "2026-11-13 06:26:57.867 " ++ timezone ++ " [35362] " ++ level[0] ++ ":" ++ whitespace ++ "test message: with details";
 
-        try testing.expectEqual(.debug, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "EET", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "test message", msg.message);
-    }
+                const msg = try parseLoggedMessage(line);
 
-    {
-        const line = "2026-11-13 06:26:57.867 EET [35362] DEBUG4:  test message";
-
-        const msg = try parseLoggedMessage(line, .{});
-
-        try testing.expectEqual(.debug, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "EET", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "test message", msg.message);
-    }
-
-    {
-        const line = "2026-11-13 06:26:57.867 EET [35362] DEBUG5:  test message";
-
-        const msg = try parseLoggedMessage(line, .{});
-
-        try testing.expectEqual(.debug, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "EET", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "test message", msg.message);
-    }
-
-    {
-        const line = "2026-11-13 06:26:57.867 EET [35362] INFO:  test message";
-
-        const msg = try parseLoggedMessage(line, .{});
-
-        try testing.expectEqual(.info, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "EET", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "test message", msg.message);
-    }
-
-    {
-        const line = "2026-11-13 06:26:57.867 EET [35362] NOTICE:  test message";
-
-        const msg = try parseLoggedMessage(line, .{});
-
-        try testing.expectEqual(.warn, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "EET", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "test message", msg.message);
-    }
-
-    {
-        const line = "2026-11-13 06:26:57.867 EET [35362] WARNING:  test message";
-
-        const msg = try parseLoggedMessage(line, .{});
-
-        try testing.expectEqual(.warn, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "EET", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "test message", msg.message);
-    }
-
-    {
-        const line = "2026-11-13 06:26:57.867 UTC [35362] ERROR:  everything went wrong, run!";
-
-        const msg = try parseLoggedMessage(line, .{});
-
-        try testing.expectEqual(.err, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "UTC", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "everything went wrong, run!", msg.message);
-    }
-
-    {
-        const line = "2026-11-13 06:26:57.867 EET [35362] LOG:  test message";
-
-        const msg = try parseLoggedMessage(line, .{});
-
-        try testing.expectEqual(.info, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "EET", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "test message", msg.message);
-    }
-
-    {
-        const line = "2026-11-13 06:26:57.867 EET [35362] FATAL:  empty password returned by client";
-
-        const msg = try parseLoggedMessage(line, .{});
-
-        try testing.expectEqual(.err, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "EET", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "empty password returned by client", msg.message);
-    }
-
-    {
-        const line = "2026-11-13 06:26:57.867 EET [35362] PANIC:  we all got to panic";
-
-        const msg = try parseLoggedMessage(line, .{
-            .panic = .err
-        });
-
-        try testing.expectEqual(.err, msg.severity);
-        try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
-        try testing.expectEqualSlices(u8, "EET", msg.timezone);
-        try testing.expectEqualSlices(u8, "35362", msg.pid);
-        try testing.expectEqualSlices(u8, "we all got to panic", msg.message);
+                try testing.expectEqual(level[1], msg.severity);
+                try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
+                try testing.expectEqualSlices(u8, timezone, msg.timezone);
+                try testing.expectEqualSlices(u8, "35362", msg.pid);
+                try testing.expectEqualSlices(u8, "test message: with details", msg.message);
+            }
+        }
     }
 }

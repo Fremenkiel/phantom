@@ -3,6 +3,12 @@ const std = @import("std");
 const clickhouse = @import("clickhouse/root.zig");
 const postgres = @import("postgres/root.zig");
 
+pub const ClickhouseInstance = clickhouse.Instance;
+pub const ClickhouseTemplate = clickhouse.Template;
+
+pub const PostgresInstance = postgres.Instance;
+pub const PostgresTemplate = postgres.Template;
+
 test "test:main:beforeAll" {
     std.testing.refAllDecls(@This());
 

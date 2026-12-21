@@ -37,15 +37,17 @@ try database.spawn();
 
 ## Clickhouse
 
+Do not use the config.xml and users.xml for production instances, as it is optimized for consistency and performance, not integrity and throughput.
+
 ```zsh
 # Start by pinning the clickhouse version to ensure no later external resolve
-clickhousectl local install 26.8.68.10
-clickhousectl local use 26.8.68.10
+clickhousectl local install 26.12
+clickhousectl local use 26.12
 
 # Create template clickhouse instance.
 cd ./test/clickhouse
 
-clickhousectl local clickhouse start template --version 26.8.68.10
+clickhousectl local clickhouse start template --version 26.12
 
 # Optional migration and seed of data.
 clickhousectl local client template \
@@ -56,6 +58,9 @@ clickhousectl local client template \
 
 # Stop server.
 clickhousectl local clickhouse stop template
+
+# Copy config
+cp ./config/* ./test/clickhouse/.clickhouse/servers/template/
 
 ```
 

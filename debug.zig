@@ -1,89 +1,122 @@
 const std = @import("std");
-const Io = std.Io;
 const mem = std.mem;
-const assert = std.debug.assert;
+
+const Io = std.Io;
+const Allocator = mem.Allocator;
+
+const phantom = @import("phantom");
 
 pub fn main(init: std.process.Init) !void {
-    _ = init;
-    const line = "2026-11-13 06:26:57.867 EET [35362] FATAL:  empty password returned by client";
+    const allocator = init.arena.allocator();
+    const io = init.io;
 
-    const msg = try parseLoggedMessage(line);
+    var instance = try phantom.PostgresInstance.init(allocator, io, "./test/postgres/template.db", "/tmp", .{ .log_level = .err });
+    defer instance.deinit();
 
-    assert(.err == msg.severity);
-    assert(mem.eql(u8, "2026-11-13 06:26:57.867", msg.timestamp));
-    assert(mem.eql(u8, "EET", msg.timezone));
-    assert(mem.eql(u8, "35362", msg.pid));
-    assert(mem.eql(u8, "empty password returned by client", msg.message));
-}
+    const socket_path = try Io.Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator);
+    defer allocator.free(socket_path);
 
-const LogMessage = struct {
-    timestamp: []const u8,
-    timezone: []const u8,
-    pid: []const u8,
-    severity: std.log.Level,
-    message: []const u8
-};
+    try createTable(allocator, io, socket_path);
 
-fn parseLoggedMessage(line: []const u8) !LogMessage {
-    assert(line.len > 0);
+    var kill_time: i64 = 0;
+    var spawn_time: i64 = 0;
+    var insert_time: i64 = 0;
 
-    var reader = Io.Reader.fixed(line);
-    const timestamp = try reader.take(23);
-    std.log.info("timestamp: {s}", .{ timestamp });
+    var now = Io.Clock.real.now(io);
 
-    // discard space
-    _ = try reader.take(1);
+    for (0..99) |i| {
+        try instance.kill(.TERM);
 
-    const timezone = try reader.takeDelimiterExclusive(' ');
-    std.log.info("timezone: {s}", .{ timestamp });
+        const current_kill_time = now.untilNow(io, .real).toMilliseconds();
+        now = Io.Clock.real.now(io);
 
-    // discard space and left bracket
-    _ = try reader.take(2);
+        try instance.spawn();
 
-    const pid = try reader.takeDelimiterExclusive(']');
-    std.log.info("pid: {s}", .{ timezone });
+        const current_spawn_time = now.untilNow(io, .real).toMilliseconds();
 
-    // discard right bracket and space
-    _ = try reader.take(2);
+        now = Io.Clock.real.now(io);
 
-    const severity = try reader.takeDelimiterExclusive(':');
-    std.log.info("severity: {s}", .{ severity });
+        try insertRow(allocator, io, socket_path);
 
-    assert(severity.len > 0);
+        const current_insert_time = now.untilNow(io, .real).toMilliseconds();
 
-    // discard colon 
-    _ = try reader.take(1);
+        now = Io.Clock.real.now(io);
 
-    while (true) {
-        const char = try reader.peekByte();
-        switch (char) {
-            '\t', ' ' => {},
-            else => break,
-        }
+        std.log.info("#{d} - kill: {d}, spawn: {d}, insert: {d}", .{ i, current_kill_time, current_spawn_time, current_insert_time });
 
-        _ = try reader.takeByte();
+        kill_time += current_kill_time;
+        spawn_time += current_spawn_time;
+        insert_time += current_insert_time;
     }
 
-    const remaining = reader.end - reader.seek;
-    std.log.info("remaining: {d}", .{ remaining });
-
-    assert(remaining > 0);
-
-    const msg = try reader.take(remaining);
-    std.log.info("msg: {s}", .{ msg });
-
-    return LogMessage{
-        .timestamp = timestamp,
-        .timezone = timezone,
-        .pid = pid,
-        .severity = switch (severity[0]) {
-            'D' => .debug,
-            'I', 'L' => .info,
-            'W', 'N' => .warn,
-            'E', 'F' => .err,
-            'P' => @panic(msg),
-            else => return error.InvalidSeverity,
-        },
-        .message = msg,
-    };
+    std.log.info("kill: {d}, spawn: {d}, insert: {d}", .{ @divTrunc(kill_time, 99), @divTrunc(spawn_time, 99), @divTrunc(insert_time, 99) });
 }
+
+fn createTable(allocator: Allocator, io: Io, socket: []const u8) !void {
+    var pg_argv = [_][]const u8{
+        "psql",
+        "-h", socket,
+        "-U", "postgres",
+        "-q", "-t", "-A",
+        "-c", "CREATE TABLE users(id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR(255) NOT NULL);",
+    };
+    const pg_result = try std.process.run(allocator, io, .{ 
+        .argv = &pg_argv,
+    });
+    defer {
+        allocator.free(pg_result.stdout);
+        allocator.free(pg_result.stderr);
+    }
+
+    if (pg_result.term != .exited or pg_result.term.exited != 0 or pg_result.stderr.len > 0) {
+        std.debug.print("Error: PSQL create failed: {s}\n", .{pg_result.stderr});
+        return error.PsqlExecutionFailed;
+    }
+}
+
+fn insertRow(allocator: Allocator, io: Io, socket: []const u8) !void {
+    var pg_argv = [_][]const u8{
+        "psql",
+        "-h", socket,
+        "-U", "postgres",
+        "-q", "-t", "-A",
+        "-c", "INSERT INTO users (name) VALUES ('kevin');",
+    };
+    const pg_result = try std.process.run(allocator, io, .{ 
+        .argv = &pg_argv,
+    });
+    defer {
+        allocator.free(pg_result.stdout);
+        allocator.free(pg_result.stderr);
+    }
+
+    if (pg_result.term != .exited or pg_result.term.exited != 0 or pg_result.stderr.len > 0) {
+        std.debug.print("Error: PSQL create failed: {s}\n", .{pg_result.stderr});
+        return error.PsqlExecutionFailed;
+    }
+}
+
+fn selectCount(allocator: Allocator, io: Io, socket: []const u8) ![]u8 {
+    var pg_argv = [_][]const u8{ 
+        "psql",
+        "-h", socket,
+        "-U", "postgres",
+        "-q", "-t", "-A", // Formatting
+        "-c", "SELECT COUNT(id) FROM users;",
+    };
+    const pg_result = try std.process.run(allocator, io, .{ 
+        .argv = &pg_argv,
+    });
+    defer {
+        allocator.free(pg_result.stdout);
+        allocator.free(pg_result.stderr);
+    }
+
+    if (pg_result.term != .exited or pg_result.term.exited != 0 or pg_result.stderr.len > 0) {
+        std.debug.print("Error: unable to select pg data: {s}\n", .{pg_result.stderr});
+        return error.PgSelectError;
+    }
+
+    return try allocator.dupe(u8, pg_result.stdout);
+}
+
