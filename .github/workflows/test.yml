@@ -1,0 +1,91 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Linux / Zig 0.17.1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ZIG_VERSION: 0.17.1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install PostgreSQL and filesystem tools
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          curl --fail --silent --show-error https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            | sudo tee /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc > /dev/null
+          echo 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-18 btrfs-progs
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+
+      - name: Install ClickHouse
+        run: |
+          curl --fail --silent --show-error https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/clickhouse-keyring.gpg > /dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg] https://packages.clickhouse.com/deb stable main' \
+            | sudo tee /etc/apt/sources.list.d/clickhouse.list
+          sudo apt-get update
+          # The static package supplies both `clickhouse server` and `clickhouse client`.
+          sudo apt-get install -y --no-install-recommends clickhouse-common-static
+          clickhouse client --version
+
+      - name: Prepare reflink-capable test filesystem
+        run: |
+          # All cloned files must live on the same filesystem, including the
+          # example tests' /tmp destinations. A fresh runner's ext4 won't do.
+          sudo truncate -s 4G /mnt/phantom-btrfs.img
+          sudo mkfs.btrfs -q /mnt/phantom-btrfs.img
+          sudo mkdir -p /mnt/phantom
+          sudo mount -o loop /mnt/phantom-btrfs.img /mnt/phantom
+          sudo mkdir -p /mnt/phantom/repo /mnt/phantom/tmp
+          sudo cp -a "$GITHUB_WORKSPACE/." /mnt/phantom/repo/
+          sudo chown -R "$(id -u):$(id -g)" /mnt/phantom/repo
+          sudo chmod 1777 /mnt/phantom/tmp
+
+      - name: Initialize templates and run tests
+        run: |
+          # Isolate the /tmp bind mount from the Actions runner and other steps.
+          # Tests run as the runner user: PostgreSQL refuses to run as root.
+          sudo env TEST_USER="$(id -un)" TEST_PATH="$PATH" \
+            unshare --mount --propagation private bash -euo pipefail <<'ROOT'
+          mount --bind /mnt/phantom/tmp /tmp
+          cd /mnt/phantom/repo
+          runuser -u "$TEST_USER" -- env PATH="$TEST_PATH" bash -euo pipefail <<'TEST'
+          initdb -D test/postgres/template.db -U postgres --auth=trust --no-sync -E UTF8 --locale=C
+          mkdir -p test/clickhouse/.clickhouse/servers/template
+          cp config/config.xml config/users.xml test/clickhouse/.clickhouse/servers/template/
+          # ClickHouse initializes its data directory on first startup.
+          zig version
+          zig build test --summary all
+          TEST
+          ROOT
+
+      - name: Clean up test filesystem
+        if: always()
+        run: |
+          if mountpoint -q /mnt/phantom; then
+            sudo umount /mnt/phantom
+          fi
+          sudo rm -f /mnt/phantom-btrfs.img
