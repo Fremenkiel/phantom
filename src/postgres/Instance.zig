@@ -169,6 +169,8 @@ fn drainStderr(i: *Instance) void {
     var r = &reader.interface;
 
     while (true) {
+        if (i.exited_event.isSet()) break;
+
         const maybe_line = r.takeDelimiter('\n') catch |err| switch (err) {
             error.StreamTooLong => {
                 _ = r.discardDelimiterInclusive('\n') catch break;
@@ -178,6 +180,7 @@ fn drainStderr(i: *Instance) void {
         };
 
         const line = maybe_line orelse break;
+        if (line.len == 0) continue;
 
         // ensure fatal entries are logged to the user
         const msg = parseLoggedMessage(line) catch |err| {

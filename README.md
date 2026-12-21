@@ -6,25 +6,58 @@ Zig lib allowing for a quick inialization of a postgres database, primarily for 
 The lib allows you to test dropouts, by killing the database process and starting a new on the same socket.
 
 # Usage
-```zig
-// creates a temp folder inside the dest dir, and creates a reflink copy of the source file
-var database = try Phantom.init(allocator, io, "./test/template.db", "/tmp", .{});
-// kills process if running and removes temp folder
-defer database.deinit();
 
+## Postgres
+
+```zig
+// stores source and dest paths, dest dir must exist
+var template = try phantom.PostgresTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp");
+// frees template paths, instances are cleaned up separately
+defer template.deinit();
+
+// creates a temp folder inside the dest dir, and creates a reflink copy of the source
 // starts postgres process using socket
-// bolcks until postgress ready message has been received
-try database.spawn();
+// blocks until postgres ready message has been received
+const instance = try template.spawn(.{ .log_level = .err });
+// kills process if running and removes temp folder
+defer instance.deinit();
 
 // socket to be used as host
 // i.e. psql -h {host} -U postgres
-const host = database.socket_path;
+const host = instance.socket_path;
 
 // blocking until terminated
-try database.kill(.TERM);
+try instance.kill(.TERM);
 
 // starts new process using same data source and socket.
-try database.spawn();
+try instance.spawn();
+```
+
+## Clickhouse
+
+```zig
+// stores source and dest paths, dest dir must exist
+var template = try phantom.ClickhouseTemplate.init(allocator, io, "./test/clickhouse/.clickhouse/servers/template", "/tmp");
+// frees template paths, instances are cleaned up separately
+defer template.deinit();
+
+// creates a temp folder inside the dest dir, and creates a reflink copy of the source
+// starts clickhouse process using the copied config
+// blocks until clickhouse ready message has been received
+const instance = try template.spawn(.{ .log_level = .err });
+// kills process if running and removes temp folder
+defer instance.deinit();
+
+// native tcp port to be used with localhost
+// i.e. clickhouse client --host localhost --port {port}
+const port = instance.port;
+
+// blocking until terminated
+try instance.kill(.TERM);
+
+// starts new process using same data source, Memory engine rows do not survive a restart
+try instance.spawn();
+// read instance.port again after restart, as the port may change
 ```
 
 # Create db
@@ -49,13 +82,6 @@ cd ./test/clickhouse
 
 clickhousectl local clickhouse start template --version 26.12
 
-# Optional migration and seed of data.
-clickhousectl local client template \
-    --queries-file /path/to/schema.sql
-
-clickhousectl local client template \
-    --queries-file /path/to/seed.sql
-
 # Stop server.
 clickhousectl local clickhouse stop template
 
@@ -68,6 +94,3 @@ cp ./config/* ./test/clickhouse/.clickhouse/servers/template/
 The postgres logged message parser assumes a standard log prefix '%m \[%p\] '
 
 https://www.postgresql.org/docs/current/runtime-config-logging.html
-
-# Deps
-https://github.com/postgres/postgres.git

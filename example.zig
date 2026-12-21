@@ -5,15 +5,15 @@ const fmt = std.fmt;
 
 const phantom = @import("phantom");
 
-pub fn run(allocator: Allocator, io: Io) !void {
+pub fn runPostgresInstance(allocator: Allocator, io: Io) !void {
     var template = try phantom.PostgresTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp");
     defer template.deinit();
 
-    const instance = try template.spawn(.{});
+    const instance = try template.spawn(.{ .log_level = .err });
     defer instance.deinit();
 
     {
-        var pg_argv = [_][]const u8{
+        var argv = [_][]const u8{
             "psql",
             "-h", instance.socket_path,
             "-U", "postgres",
@@ -21,22 +21,22 @@ pub fn run(allocator: Allocator, io: Io) !void {
             "-c", "CREATE TABLE users(id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR(255) NOT NULL);",
         };
 
-        const pg_result = try std.process.run(allocator, io, .{ 
-            .argv = &pg_argv,
+        const result = try std.process.run(allocator, io, .{ 
+            .argv = &argv,
         });
         defer {
-            allocator.free(pg_result.stdout);
-            allocator.free(pg_result.stderr);
+            allocator.free(result.stdout);
+            allocator.free(result.stderr);
         }
 
-        if (pg_result.term != .exited or pg_result.term.exited != 0 or pg_result.stderr.len > 0) {
-            std.debug.print("Error: PSQL create failed: {s}\n", .{pg_result.stderr});
+        if (result.term != .exited or result.term.exited != 0 or result.stderr.len > 0) {
+            std.debug.print("Error: PSQL create failed: {s}\n", .{result.stderr});
             return error.PsqlExecutionFailed;
         }
     }
 
     {
-        var pg_argv = [_][]const u8{
+        var argv = [_][]const u8{
             "psql",
             "-h", instance.socket_path,
             "-U", "postgres",
@@ -44,17 +44,74 @@ pub fn run(allocator: Allocator, io: Io) !void {
             "-c", "INSERT INTO users (name) VALUES ('kevin');",
         };
 
-        const pg_result = try std.process.run(allocator, io, .{ 
-            .argv = &pg_argv,
+        const result = try std.process.run(allocator, io, .{ 
+            .argv = &argv,
         });
         defer {
-            allocator.free(pg_result.stdout);
-            allocator.free(pg_result.stderr);
+            allocator.free(result.stdout);
+            allocator.free(result.stderr);
         }
 
-        if (pg_result.term != .exited or pg_result.term.exited != 0 or pg_result.stderr.len > 0) {
-            std.debug.print("Error: PSQL create failed: {s}\n", .{pg_result.stderr});
+        if (result.term != .exited or result.term.exited != 0 or result.stderr.len > 0) {
+            std.debug.print("Error: PSQL create failed: {s}\n", .{result.stderr});
             return error.PsqlExecutionFailed;
+        }
+    }
+}
+
+pub fn runClickhouseInstance(allocator: Allocator, io: Io) !void {
+    var template = try phantom.ClickhouseTemplate.init(allocator, io, "./test/clickhouse/.clickhouse/servers/template", "/tmp");
+    defer template.deinit();
+
+    const instance = try template.spawn(.{ .log_level = .err });
+    defer instance.deinit();
+
+    const port = try allocator.print("{d}", .{ instance.port });
+    defer allocator.free(port);
+
+    {
+        var argv = [_][]const u8{
+            "clickhouse",
+            "client",
+            "--host", "localhost",
+            "--port", port,
+            "--query", "CREATE TABLE IF NOT EXISTS users(id UUID DEFAULT generateUUIDv4(), name String) ENGINE = Memory;",
+        };
+
+        const result = try std.process.run(allocator, io, .{ 
+            .argv = &argv,
+        });
+        defer {
+            allocator.free(result.stdout);
+            allocator.free(result.stderr);
+        }
+
+        if (result.term != .exited or result.term.exited != 0 or result.stderr.len > 0) {
+            std.debug.print("Error: Clickhouse create failed: {s}\n", .{result.stderr});
+            return error.ClickhouseExecutionFailed;
+        }
+    }
+
+    {
+        var argv = [_][]const u8{
+            "clickhouse",
+            "client",
+            "--host", "localhost",
+            "--port", port,
+            "--query", "INSERT INTO users (name) VALUES ('kevin');",
+        };
+
+        const result = try std.process.run(allocator, io, .{ 
+            .argv = &argv,
+        });
+        defer {
+            allocator.free(result.stdout);
+            allocator.free(result.stderr);
+        }
+
+        if (result.term != .exited or result.term.exited != 0 or result.stderr.len > 0) {
+            std.debug.print("Error: Clickhouse insert failed: {s}\n", .{result.stderr});
+            return error.ClickhouseExecutionFailed;
         }
     }
 }
@@ -65,5 +122,6 @@ test "exapmle: run" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    try run(allocator, io);
+    try runPostgresInstance(allocator, io);
+    try runClickhouseInstance(allocator, io);
 }

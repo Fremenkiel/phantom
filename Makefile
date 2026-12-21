@@ -1,4 +1,13 @@
-.PHONY: test test-reflink
+.PHONY: setup-db test test-reflink
+
+setup-db:
+	/opt/homebrew/opt/postgresql@18/bin/initdb -D test/postgres/template.db -U postgres --auth=trust --no-sync -E UTF8 --locale=C
+	cd ./test/clickhouse
+	clickhousectl local clickhouse start template --version 26.12
+	clickhousectl local clickhouse stop template
+	cd ../../
+	cp ./config/* ./test/clickhouse/.clickhouse/servers/template/
+
 
 test-reflink:
 	zig test src/reflink.zig

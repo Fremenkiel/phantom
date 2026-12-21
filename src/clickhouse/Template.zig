@@ -135,7 +135,7 @@ test "Template: spawn and kill" {
 
         try instance.kill(.TERM);
 
-        try testing.expectError(error.ClickhousectlExecutionFailed, insertRow(allocator, io, port));
+        try testing.expectError(error.ClickhouseExecutionFailed, insertRow(allocator, io, port));
     }
 }
 
@@ -165,7 +165,7 @@ fn createTable(allocator: Allocator, io: Io, port: []const u8) !void {
         "client",
         "--host", "localhost",
         "--port", port,
-        "--query", "CREATE TABLE IF NOT EXISTS users(id UUID DEFAULT generateUUIDv4(), name String) ENGINE = MergeTree ORDER BY id;",
+        "--query", "CREATE TABLE IF NOT EXISTS users(id UUID DEFAULT generateUUIDv4(), name String) ENGINE = Memory;",
     };
     const ch_result = try std.process.run(allocator, io, .{ 
         .argv = &ch_argv,
@@ -176,7 +176,7 @@ fn createTable(allocator: Allocator, io: Io, port: []const u8) !void {
     }
 
     if (ch_result.term != .exited or ch_result.term.exited != 0 or ch_result.stderr.len > 0) {
-        return error.ClickhousectlExecutionFailed;
+        return error.ClickhouseExecutionFailed;
     }
 }
 
@@ -197,7 +197,7 @@ fn insertRow(allocator: Allocator, io: Io, port: []const u8) !void {
     }
 
     if (ch_result.term != .exited or ch_result.term.exited != 0 or ch_result.stderr.len > 0) {
-        return error.ClickhousectlExecutionFailed;
+        return error.ClickhouseExecutionFailed;
     }
 }
 
@@ -218,7 +218,7 @@ fn selectCount(allocator: Allocator, io: Io, port: []const u8) ![]u8 {
     }
 
     if (ch_result.term != .exited or ch_result.term.exited != 0 or ch_result.stderr.len > 0) {
-        return error.ClickhousectlSelectError;
+        return error.ClickhouseSelectError;
     }
 
     return try allocator.dupe(u8, ch_result.stdout);
