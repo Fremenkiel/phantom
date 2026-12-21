@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 
 const clickhouse = @import("clickhouse/root.zig");
@@ -13,7 +14,12 @@ test "test:main:beforeAll" {
     std.testing.refAllDecls(@This());
 
     _ = @import("filesystem/TmpDir.zig");
-    _ = @import("filesystem/darwin.zig");
-    _ = @import("filesystem/linux.zig");
     _ = @import("filesystem/reflink.zig");
+
+    if (builtin.os.tag.isDarwin()) {
+        _ = @import("filesystem/darwin.zig");
+    }
+    if (builtin.os.tag == .linux) {
+        _ = @import("filesystem/linux.zig");
+    }
 }
