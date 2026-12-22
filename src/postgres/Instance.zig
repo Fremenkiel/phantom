@@ -76,7 +76,7 @@ pub fn init(allocator: Allocator, io: Io, source_path: []const u8, dest_path: []
     var sub_dir = TmpDir.init(io, dest_path) catch { return Error.CreateDirError; };
     errdefer sub_dir.deinit();
 
-    reflink.copyOnWrite(cwd, source_path, sub_dir.dir, "data", io, .{}) catch { return Error.FileCopyError; };
+    reflink.clone(cwd, source_path, sub_dir.dir, "data", io) catch { return Error.FileCopyError; };
 
     const data_path = try allocator.print("{s}/{s}/data", .{ dest_path, sub_dir.sub_path });
     errdefer allocator.free(data_path);

@@ -60,35 +60,51 @@ try instance.spawn();
 // read instance.port again after restart, as the port may change
 ```
 
-# Create db
+# Setup and testing
 
-## Postgres
+## Local
 
-```zsh
-/opt/homebrew/opt/postgresql@18/bin/initdb -D test/postgres/template.db -U postgres --auth=trust --no-sync -E UTF8 --locale=C
+Install Zig 0.17.1, PostgreSQL 18, and ClickHouse. Put PostgreSQL's binaries
+(`initdb`, `postgres`, and `psql`) and `clickhouse` on `PATH`. For Homebrew:
+
+```sh
+export PATH="$(brew --prefix postgresql@18)/bin:$PATH"
+make setup-db
+make test
 ```
 
-## Clickhouse
+`make setup-db` initializes the PostgreSQL template only if it does not already
+exist and copies the ClickHouse configs into its template directory. ClickHouse
+initializes its data on first startup; `clickhousectl` is not required. Override
+`INITDB=/path/to/initdb` if needed. Run setup and tests as a non-root user.
 
-Do not use the config.xml and users.xml for production instances, as it is optimized for consistency and performance, not integrity and throughput.
+Do not use `config/config.xml` and `config/users.xml` for production instances:
+they are optimized for testing, not integrity and throughput.
 
-```zsh
-# Start by pinning the clickhouse version to ensure no later external resolve
-clickhousectl local install 26.12
-clickhousectl local use 26.12
+`make test` runs all library and example tests, including reflink tests.
+`make test-reflink` runs just the filesystem cloning tests. Local tests require
+a reflink-capable filesystem (APFS on macOS, Btrfs on Linux), with the repository
+and `/tmp` on the same filesystem for the example tests.
 
-# Create template clickhouse instance.
-cd ./test/clickhouse
+## Linux in Docker
 
-clickhousectl local clickhouse start template --version 26.12
-
-# Stop server.
-clickhousectl local clickhouse stop template
-
-# Copy config
-cp ./config/* ./test/clickhouse/.clickhouse/servers/template/
-
+```sh
+make test-linux
 ```
+
+This builds an Ubuntu image with Zig, PostgreSQL 18, and ClickHouse, then runs
+`make setup-db` and the full `make test` suite as a non-root user. Both ARM64 and
+AMD64 hosts are supported. Only Docker is required on the host.
+
+The container needs `--privileged` and a Docker Linux kernel with Btrfs and loop
+device support. It creates a disposable 4 GiB sparse Btrfs filesystem so the
+repository, database templates, build cache, and `/tmp` all support reflinks.
+The current working tree (including uncommitted changes) is copied from a
+read-only mount; host database files and build caches are excluded. Test data
+is discarded when the container exits, and failures propagate to Make.
+
+Override `ZIG_VERSION`, `TEST_LINUX_IMAGE`, or `DOCKER` on the Make command line
+if needed. The Docker image is cached between runs.
 
 # Nice to know
 The postgres logged message parser assumes a standard log prefix '%m \[%p\] '

@@ -23,6 +23,7 @@ const TmpDir = @import("../filesystem/TmpDir.zig");
 const reflink = @import("../filesystem/reflink.zig");
 
 const ready_timeout_ms = 2_500;
+const terminating_timeout_ms = 2_500;
 
 const processing_str = "Processing configuration file";
 const port_str = "Listening for native protocol (tcp): 127.0.0.1:";
@@ -85,7 +86,7 @@ pub fn init(allocator: Allocator, io: Io, source_path: []const u8, dest_path: []
     var sub_dir = TmpDir.init(io, dest_path) catch { return Error.CreateDirError; };
     errdefer sub_dir.deinit();
 
-    reflink.copyOnWrite(cwd, source_path, sub_dir.dir, "data", io, .{}) catch { return Error.FileCopyError; };
+    reflink.clone(cwd, source_path, sub_dir.dir, "data", io) catch { return Error.FileCopyError; };
 
     const data_path = try allocator.print("{s}/{s}/data", .{ dest_path, sub_dir.sub_path });
     errdefer allocator.free(data_path);
@@ -336,6 +337,7 @@ PermissionDenied,
 AccessDenied,
 Canceled,
 UnexpectedError,
+Timeout,
 };
 
 pub fn kill(i: *Instance, sig: posix.SIG) KillError!void {
@@ -355,7 +357,30 @@ pub fn kill(i: *Instance, sig: posix.SIG) KillError!void {
         }
     }
     
-    try i.terminating_event.wait(i.io);
+    const Result = union(enum) {
+        terminating: Io.Cancelable!void,
+        timeout: Io.Cancelable!void,
+    };
+
+    var results: [2]Result = undefined;
+    var select = Io.Select(Result).init(i.io, &results);
+
+    defer select.cancelDiscard();
+
+    select.async(.terminating, Io.Event.wait, .{ &i.terminating_event, i.io });
+    select.async(.timeout, Io.sleep, .{ i.io, Io.Duration.fromMilliseconds(terminating_timeout_ms), .awake });
+
+    const result = try select.await();
+
+    switch (result) {
+        .terminating => |read_result| {
+            try read_result;
+        },
+        .timeout => |sleep_result| {
+            try sleep_result;
+            return KillError.Timeout;
+        },
+    }
 
     i.wakeListener();
 
