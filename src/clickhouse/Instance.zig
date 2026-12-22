@@ -523,7 +523,8 @@ test "Instance: spawn and kill" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
@@ -536,16 +537,12 @@ test "Instance: spawn and kill" {
     try createTable(allocator, io, port);
     allocator.free(port);
 
-    for (0..99) |_| {
-        try instance.kill(.TERM);
-        try instance.spawn();
+    try instance.kill(.TERM);
+    try instance.spawn();
 
-        port = try allocator.print("{d}", .{instance.port});
-
-        try insertRow(allocator, io, port);
-
-        allocator.free(port);
-    }
+    port = try allocator.print("{d}", .{instance.port});
+    try insertRow(allocator, io, port);
+    allocator.free(port);
 
     port = try allocator.print("{d}", .{instance.port});
 
@@ -554,7 +551,7 @@ test "Instance: spawn and kill" {
 
     allocator.free(port);
 
-    // Memory engine rows do now survive a restart.
+    // Memory engine rows do not survive a restart.
     try testing.expectEqualSlices(u8, "1\n", count);
 }
 

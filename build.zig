@@ -38,6 +38,18 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_example_tests.step);
 
+    const stress_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stress.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    stress_tests.root_module.addImport("phantom", mod);
+    const run_stress_tests = b.addRunArtifact(stress_tests);
+    const stress_step = b.step("test-stress", "Run opt-in database stress tests");
+    stress_step.dependOn(&run_stress_tests.step);
+
     const debug_exe = b.addExecutable(.{
         .name = "debug ergo",
         .root_module = b.createModule(.{

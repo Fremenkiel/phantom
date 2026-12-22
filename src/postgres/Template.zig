@@ -109,7 +109,8 @@ test "Template: spawn and kill" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
@@ -117,26 +118,21 @@ test "Template: spawn and kill" {
     var template = try Template.init(allocator, io, "./test/postgres/template.db", dest_path);
     defer template.deinit();
 
-    for (0..99) |_| {
-        const instance = try template.spawn(.{});
-        defer instance.deinit();
+    const instance = try template.spawn(.{});
+    defer instance.deinit();
 
-        const socket_path = try Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator);
-        defer allocator.free(socket_path);
+    const socket_path = try Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator);
+    defer allocator.free(socket_path);
 
-        try createTable(allocator, io, socket_path);
+    try createTable(allocator, io, socket_path);
+    try insertRow(allocator, io, socket_path);
 
-        try insertRow(allocator, io, socket_path);
+    const count = try selectCount(allocator, io, socket_path);
+    defer allocator.free(count);
+    try testing.expectEqualSlices(u8, "1\n", count);
 
-        const count = try selectCount(allocator, io, socket_path);
-        defer allocator.free(count);
-
-        try testing.expectEqualSlices(u8, "1\n", count);
-
-        try instance.kill(.TERM);
-
-        try testing.expectError(error.PsqlExecutionFailed, insertRow(allocator, io, socket_path));
-    }
+    try instance.kill(.TERM);
+    try testing.expectError(error.PsqlExecutionFailed, insertRow(allocator, io, socket_path));
 }
 
 test "Template: spawn multiple processes" {

@@ -81,7 +81,12 @@ initializes its data on first startup; `clickhousectl` is not required. Override
 Do not use `config/config.xml` and `config/users.xml` for production instances:
 they are optimized for testing, not integrity and throughput.
 
-`make test` runs all library and example tests, including reflink tests.
+`make test` runs the regular library and example tests, including reflink tests.
+The 99-cycle PostgreSQL and ClickHouse spawn/kill and restart checks live in
+`stress.zig` and are excluded from the default tests and CI. Run them explicitly
+with `make test-stress` (or `zig build test-stress`) after `make setup-db`.
+Stress tests require the same database binaries and reflink-capable filesystem
+as the regular suite.
 `make test-reflink` runs just the filesystem cloning tests. Local tests require
 a reflink-capable filesystem (APFS on macOS, Btrfs on Linux), with the repository
 and `/tmp` on the same filesystem for the example tests.

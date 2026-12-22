@@ -109,7 +109,8 @@ test "Template: spawn and kill" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const tmp_dir = testing.tmpDir(.{});
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
@@ -117,26 +118,21 @@ test "Template: spawn and kill" {
     var template = try Template.init(allocator, io, "./test/clickhouse/.clickhouse/servers/template/", dest_path);
     defer template.deinit();
 
-    for (0..99) |_| {
     const instance = try template.spawn(.{ .log_level = .err });
-        defer instance.deinit();
+    defer instance.deinit();
 
-        const port = try allocator.print("{d}", .{instance.port});
-        defer allocator.free(port);
+    const port = try allocator.print("{d}", .{instance.port});
+    defer allocator.free(port);
 
-        try createTable(allocator, io, port);
+    try createTable(allocator, io, port);
+    try insertRow(allocator, io, port);
 
-        try insertRow(allocator, io, port);
+    const count = try selectCount(allocator, io, port);
+    defer allocator.free(count);
+    try testing.expectEqualSlices(u8, "1\n", count);
 
-        const count = try selectCount(allocator, io, port);
-        defer allocator.free(count);
-
-        try testing.expectEqualSlices(u8, "1\n", count);
-
-        try instance.kill(.TERM);
-
-        try testing.expectError(error.ClickhouseExecutionFailed, insertRow(allocator, io, port));
-    }
+    try instance.kill(.TERM);
+    try testing.expectError(error.ClickhouseExecutionFailed, insertRow(allocator, io, port));
 }
 
 test "Template: spawn multiple processes" {

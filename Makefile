@@ -4,7 +4,7 @@ DOCKER ?= docker
 ZIG_VERSION ?= 0.17.1
 TEST_LINUX_IMAGE ?= phantom-test-linux
 
-.PHONY: setup-db test test-reflink test-linux
+.PHONY: setup-db test test-stress test-reflink test-linux
 
 setup-db:
 	@mkdir -p test/postgres test/clickhouse/.clickhouse/servers/template
@@ -18,6 +18,9 @@ test-reflink:
 
 test:
 	$(ZIG) build test --summary all
+
+test-stress:
+	$(ZIG) build test-stress --summary all
 
 test-linux:
 	$(DOCKER) build --build-arg ZIG_VERSION=$(ZIG_VERSION) -t $(TEST_LINUX_IMAGE) -f docker/test.Dockerfile docker
