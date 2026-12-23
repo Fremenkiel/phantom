@@ -15,6 +15,7 @@ const Thread = std.Thread;
 const assert = std.debug.assert;
 
 const reflink = @import("../filesystem/reflink.zig");
+const port_allocator = @import("../port_allocator.zig");
 
 const TmpDir = @import("../filesystem/TmpDir.zig");
 
@@ -33,14 +34,21 @@ const Status = enum(u8) {
     Failed
 };
 
+pub const Protocol = enum(u8) {
+    socket,
+    tcp
+};
+
 pub const Options = struct { 
     log_level: log.Level = .info,
+    protocol: Protocol = .socket, 
 };
 
 allocator: Allocator,
 io: Io,
 
 log_level: log.Level,
+protocol: Protocol,
 
 child: ?process.Child = null,
 mutex: Io.Mutex = .init,
@@ -51,6 +59,7 @@ exited_event: Io.Event = .unset,
 sub_dir: TmpDir,
 data_path: []const u8,
 socket_path: []const u8,
+port: u16,
 
 status: Status,
 term_result: ?process.Child.Term = null,
@@ -81,8 +90,8 @@ pub fn init(allocator: Allocator, io: Io, source_path: []const u8, dest_path: []
     const data_path = try allocator.print("{s}/{s}/data", .{ dest_path, sub_dir.sub_path });
     errdefer allocator.free(data_path);
 
-    const socket_path = try allocator.print("{s}/sock", .{ data_path });
-    errdefer allocator.free(socket_path);
+    const socket_path = if (options.protocol == .socket) try allocator.print("{s}/sock", .{ data_path }) else undefined;
+    errdefer if (options.protocol == .socket) allocator.free(socket_path);
 
     sub_dir.dir.createDir(io, "data/sock", .default_dir ) catch return Error.SockCreateError;
 
@@ -92,8 +101,10 @@ pub fn init(allocator: Allocator, io: Io, source_path: []const u8, dest_path: []
         .sub_dir = sub_dir,
         .data_path = data_path,
         .socket_path = socket_path,
+        .port = undefined,
         .status = .Initialized,
         .log_level = options.log_level,
+        .protocol = options.protocol,
     };
 
     try instance.spawn();
@@ -118,7 +129,8 @@ pub fn deinit(i: *Instance) void {
     }
 
     i.allocator.free(i.data_path);
-    i.allocator.free(i.socket_path);
+
+    if (i.protocol == .socket) i.allocator.free(i.socket_path);
 
     i.sub_dir.deinit();
 
@@ -129,14 +141,49 @@ pub const SpawnError = error{
 ProcessAlreadyExist,
 UnexpectedStatus,
 UnexpectedError,
-} || process.SpawnError || Io.ConcurrentError || WaitUntilReadyError;
+} || process.SpawnError || Io.ConcurrentError || WaitUntilReadyError || port_allocator.GetFreePortError;
 
 pub fn spawn(i: *Instance) SpawnError!void {
-    if (i.child != null) return SpawnError.ProcessAlreadyExist;
-    if (i.status == .Running) return SpawnError.UnexpectedStatus;
+    if (i.child != null) return error.ProcessAlreadyExist;
+    if (i.status == .Running) return error.UnexpectedStatus;
 
-    const argv = &[_][]const u8{ "postgres", "-D", i.data_path, "-k", "./sock", "-c", "listen_addresses=", };
+    switch (i.protocol) {
+        .socket => try i.spawnSocket(),
+        .tcp => try i.spawnTcp(),
+    }
+}
 
+fn spawnSocket(i: *Instance) SpawnError!void {
+    try i.spawnProcess(&.{
+        "postgres",
+        "-D", i.data_path,
+        "-k", "./sock",
+        "-c", "listen_addresses=",
+    });
+}
+
+fn spawnTcp(i: *Instance) SpawnError!void {
+    try port_allocator.mutex.lock(i.io);
+    defer port_allocator.mutex.unlock(i.io);
+
+    i.port = try port_allocator.getFreePort(i.io);
+
+    const port_str = try i.allocator.print("{d}", .{i.port});
+    defer i.allocator.free(port_str);
+
+    try i.spawnProcess(&.{
+        "postgres",
+        "-D", i.data_path,
+        "-h", "127.0.0.1",
+        "-k", "",
+        "-p", port_str,
+    });
+}
+
+fn spawnProcess(
+    i: *Instance,
+    argv: []const []const u8,
+) SpawnError!void {
     i.child = try process.spawn(i.io, .{
         .argv = argv,
         .stdout = .ignore,
@@ -426,7 +473,7 @@ test "Instance: init" {
     defer data_file.close(io);
 }
 
-test "Instance: spawn and kill" {
+test "Instance: spawn and kill (socket)" {
     const allocator = testing.allocator;
     const io = testing.io;
 
@@ -442,13 +489,46 @@ test "Instance: spawn and kill" {
     const socket_path = try Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator);
     defer allocator.free(socket_path);
 
-    try createTable(allocator, io, socket_path);
+    try createTable(allocator, io, socket_path, "");
 
     try instance.kill(.TERM);
     try instance.spawn();
-    try insertRow(allocator, io, socket_path);
+    try insertRow(allocator, io, socket_path, "");
 
-    const count = try selectCount(allocator, io, socket_path);
+    const count = try selectCount(allocator, io, socket_path, "");
+    defer allocator.free(count);
+
+    try testing.expectEqualSlices(u8, "1\n", count);
+}
+
+test "Instance: spawn and kill (tcp)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    defer allocator.free(dest_path);
+
+    var instance = try Instance.init(allocator, io, "./test/postgres/template.db", dest_path, .{ .protocol = .tcp });
+    defer instance.deinit();
+
+    var port = try allocator.print("{d}", .{ instance.port });
+    defer allocator.free(port);
+
+    try createTable(allocator, io, "127.0.0.1", port);
+
+    try instance.kill(.TERM);
+    allocator.free(port);
+
+    try instance.spawn();
+
+    port = try allocator.print("{d}", .{ instance.port });
+
+    try insertRow(allocator, io, "127.0.0.1", port);
+
+    const count = try selectCount(allocator, io, "127.0.0.1", port);
     defer allocator.free(count);
 
     try testing.expectEqualSlices(u8, "1\n", count);
@@ -471,10 +551,12 @@ test "Instance: spawn multiple processes" {
     try testing.expectError(SpawnError.ProcessAlreadyExist, err);
 }
 
-fn createTable(allocator: Allocator, io: Io, socket: []const u8) !void {
+
+fn createTable(allocator: Allocator, io: Io, host: []const u8, port: []const u8) !void {
     var pg_argv = [_][]const u8{
         "psql",
-        "-h", socket,
+        "-h", host,
+        "-p", port,
         "-U", "postgres",
         "-q", "-t", "-A",
         "-c", "CREATE TABLE users(id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR(255) NOT NULL);",
@@ -493,10 +575,11 @@ fn createTable(allocator: Allocator, io: Io, socket: []const u8) !void {
     }
 }
 
-fn insertRow(allocator: Allocator, io: Io, socket: []const u8) !void {
+fn insertRow(allocator: Allocator, io: Io, host: []const u8, port: []const u8) !void {
     var pg_argv = [_][]const u8{
         "psql",
-        "-h", socket,
+        "-h", host,
+        "-p", port,
         "-U", "postgres",
         "-q", "-t", "-A",
         "-c", "INSERT INTO users (name) VALUES ('kevin');",
@@ -515,10 +598,11 @@ fn insertRow(allocator: Allocator, io: Io, socket: []const u8) !void {
     }
 }
 
-fn selectCount(allocator: Allocator, io: Io, socket: []const u8) ![]u8 {
+fn selectCount(allocator: Allocator, io: Io, host: []const u8, port: []const u8) ![]u8 {
     var pg_argv = [_][]const u8{ 
         "psql",
-        "-h", socket,
+        "-h", host,
+        "-p", port,
         "-U", "postgres",
         "-q", "-t", "-A", // Formatting
         "-c", "SELECT COUNT(id) FROM users;",

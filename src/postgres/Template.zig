@@ -105,7 +105,7 @@ test "Template: spawn" {
     defer instance.deinit();
 }
 
-test "Template: spawn and kill" {
+test "Template: spawn and kill (socket)" {
     const allocator = testing.allocator;
     const io = testing.io;
 
@@ -124,15 +124,47 @@ test "Template: spawn and kill" {
     const socket_path = try Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator);
     defer allocator.free(socket_path);
 
-    try createTable(allocator, io, socket_path);
-    try insertRow(allocator, io, socket_path);
+    try createTable(allocator, io, socket_path, "");
+    try insertRow(allocator, io, socket_path, "");
 
-    const count = try selectCount(allocator, io, socket_path);
+    const count = try selectCount(allocator, io, socket_path, "");
     defer allocator.free(count);
+
     try testing.expectEqualSlices(u8, "1\n", count);
 
     try instance.kill(.TERM);
-    try testing.expectError(error.PsqlExecutionFailed, insertRow(allocator, io, socket_path));
+    try testing.expectError(error.PsqlExecutionFailed, insertRow(allocator, io, socket_path, ""));
+}
+
+test "Template: spawn and kill (tcp)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    defer allocator.free(dest_path);
+
+    var template = try Template.init(allocator, io, "./test/postgres/template.db", dest_path);
+    defer template.deinit();
+
+    const instance = try template.spawn(.{ .protocol = .tcp });
+    defer instance.deinit();
+
+    const port = try allocator.print("{d}", .{ instance.port });
+    defer allocator.free(port);
+
+    try createTable(allocator, io, "127.0.0.1", port);
+    try insertRow(allocator, io, "127.0.0.1", port);
+
+    const count = try selectCount(allocator, io, "127.0.0.1", port);
+    defer allocator.free(count);
+
+    try testing.expectEqualSlices(u8, "1\n", count);
+
+    try instance.kill(.TERM);
+    try testing.expectError(error.PsqlExecutionFailed, insertRow(allocator, io, "127.0.0.1", port));
 }
 
 test "Template: spawn multiple processes" {
@@ -155,10 +187,11 @@ test "Template: spawn multiple processes" {
     defer instance_2.deinit();
 }
 
-fn createTable(allocator: Allocator, io: Io, socket: []const u8) !void {
+fn createTable(allocator: Allocator, io: Io, host: []const u8, port: []const u8) !void {
     var pg_argv = [_][]const u8{
         "psql",
-        "-h", socket,
+        "-h", host,
+        "-p", port,
         "-U", "postgres",
         "-q", "-t", "-A",
         "-c", "CREATE TABLE users(id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR(255) NOT NULL);",
@@ -176,10 +209,11 @@ fn createTable(allocator: Allocator, io: Io, socket: []const u8) !void {
     }
 }
 
-fn insertRow(allocator: Allocator, io: Io, socket: []const u8) !void {
+fn insertRow(allocator: Allocator, io: Io, host: []const u8, port: []const u8) !void {
     var pg_argv = [_][]const u8{
         "psql",
-        "-h", socket,
+        "-h", host,
+        "-p", port,
         "-U", "postgres",
         "-q", "-t", "-A",
         "-c", "INSERT INTO users (name) VALUES ('kevin');",
@@ -197,10 +231,11 @@ fn insertRow(allocator: Allocator, io: Io, socket: []const u8) !void {
     }
 }
 
-fn selectCount(allocator: Allocator, io: Io, socket: []const u8) ![]u8 {
+fn selectCount(allocator: Allocator, io: Io, host: []const u8, port: []const u8) ![]u8 {
     var pg_argv = [_][]const u8{ 
         "psql",
-        "-h", socket,
+        "-h", host,
+        "-p", port,
         "-U", "postgres",
         "-q", "-t", "-A", // Formatting
         "-c", "SELECT COUNT(id) FROM users;",

@@ -19,14 +19,15 @@ const assert = std.debug.assert;
 const is_darwin = native_os.isDarwin();
 const is_linux = native_os == .linux;
 
-const TmpDir = @import("../filesystem/TmpDir.zig");
 const reflink = @import("../filesystem/reflink.zig");
+const port_allocator = @import("../port_allocator.zig");
+
+const TmpDir = @import("../filesystem/TmpDir.zig");
 
 const ready_timeout_ms = 2_500;
 const terminating_timeout_ms = 2_500;
 
 const processing_str = "Processing configuration file";
-const port_str = "Listening for native protocol (tcp): 127.0.0.1:";
 const ready_str = "Ready for connections";
 const terminating_str = "Waiting for current connections to close";
 
@@ -137,7 +138,7 @@ pub const SpawnError = error{
 ProcessAlreadyExist,
 UnexpectedStatus,
 UnexpectedError,
-} || process.SpawnError || Io.ConcurrentError || WaitUntilReadyError || Allocator.Error;
+} || process.SpawnError || Io.ConcurrentError || WaitUntilReadyError || Allocator.Error || port_allocator.GetFreePortError;
 
 pub fn spawn(i: *Instance) SpawnError!void {
     if (i.child != null) return SpawnError.ProcessAlreadyExist;
@@ -155,6 +156,17 @@ pub fn spawn(i: *Instance) SpawnError!void {
     );
     defer i.allocator.free(path_arg);
 
+    try port_allocator.mutex.lock(i.io);
+    defer port_allocator.mutex.unlock(i.io);
+
+    i.port = try port_allocator.getFreePort(i.io);
+
+    const port_arg = try i.allocator.print(
+    "--tcp_port={d}",
+    .{i.port}
+    );
+    defer i.allocator.free(port_arg);
+
     const argv = &[_][]const u8{
          "env",
         "CLICKHOUSE_WATCHDOG_ENABLE=0",
@@ -162,7 +174,8 @@ pub fn spawn(i: *Instance) SpawnError!void {
         "server",
         config_arg,
         "--",
-        path_arg
+        path_arg,
+        port_arg,
     };
 
     i.child = try process.spawn(i.io, .{
@@ -227,9 +240,6 @@ fn drainStderr(i: *Instance) void {
         }
 
         if (!i.ready_event.isSet() and msg.severity == .info) {
-            if (mem.indexOf(u8, msg.message, port_str) != null) {
-                i.port = fmt.parseInt(u16, msg.message[port_str.len..], 10) catch @panic("invalid port");
-            }
             if (mem.indexOf(u8, msg.message, ready_str) != null) {
                 i.ready_event.set(i.io);
             }
@@ -533,6 +543,7 @@ test "Instance: spawn and kill" {
     defer instance.deinit();
 
     var port = try allocator.print("{d}", .{instance.port});
+    errdefer allocator.free(port);
 
     try createTable(allocator, io, port);
     allocator.free(port);
