@@ -121,7 +121,7 @@ test "Template: spawn and kill" {
     const instance = try template.spawn(.{ .log_level = .err });
     defer instance.deinit();
 
-    const port = try allocator.print("{d}", .{instance.port});
+    const port = try allocator.print("{d}", .{instance.endpoint.port});
     defer allocator.free(port);
 
     try createTable(allocator, io, port);

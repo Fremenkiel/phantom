@@ -63,7 +63,9 @@ sub_dir: TmpDir,
 
 data_path: []const u8,
 
-port: u16,
+endpoint:  struct {
+    port: u16,
+},
 
 status: Status,
 term_result: ?process.Child.Term = null,
@@ -97,7 +99,7 @@ pub fn init(allocator: Allocator, io: Io, source_path: []const u8, dest_path: []
         .io = io,
         .sub_dir = sub_dir,
         .data_path = data_path,
-        .port = undefined,
+        .endpoint = undefined,
         .status = .Initialized,
         .log_level = options.log_level,
     };
@@ -159,11 +161,11 @@ pub fn spawn(i: *Instance) SpawnError!void {
     try port_allocator.mutex.lock(i.io);
     defer port_allocator.mutex.unlock(i.io);
 
-    i.port = try port_allocator.getFreePort(i.io);
+    i.endpoint.port = try port_allocator.getFreePort(i.io);
 
     const port_arg = try i.allocator.print(
     "--tcp_port={d}",
-    .{i.port}
+    .{i.endpoint.port}
     );
     defer i.allocator.free(port_arg);
 
@@ -405,13 +407,13 @@ pub fn kill(i: *Instance, sig: posix.SIG) KillError!void {
     }
 
     i.child = null;
-    i.port = undefined;
+    i.endpoint = undefined;
 }
 
 fn wakeListener(i: *Instance) void {
     const addr = net.IpAddress.parseIp4(
         "127.0.0.1",
-        i.port,
+        i.endpoint.port,
     ) catch unreachable;
 
     if (addr.connect(i.io, .{ .mode = .stream })) |stream| {
@@ -542,7 +544,7 @@ test "Instance: spawn and kill" {
     var instance = try Instance.init(allocator, io, "./test/clickhouse/.clickhouse/servers/template/", dest_path, .{ .log_level = .err });
     defer instance.deinit();
 
-    var port = try allocator.print("{d}", .{instance.port});
+    var port = try allocator.print("{d}", .{instance.endpoint.port});
     errdefer allocator.free(port);
 
     try createTable(allocator, io, port);
@@ -551,11 +553,11 @@ test "Instance: spawn and kill" {
     try instance.kill(.TERM);
     try instance.spawn();
 
-    port = try allocator.print("{d}", .{instance.port});
+    port = try allocator.print("{d}", .{instance.endpoint.port});
     try insertRow(allocator, io, port);
     allocator.free(port);
 
-    port = try allocator.print("{d}", .{instance.port});
+    port = try allocator.print("{d}", .{instance.endpoint.port});
 
     const count = try selectCount(allocator, io, port);
     defer allocator.free(count);

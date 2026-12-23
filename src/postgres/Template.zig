@@ -12,64 +12,68 @@ const assert = std.debug.assert;
 const is_darwin = native_os.isDarwin();
 const is_linux = native_os == .linux;
 
-const Instance = @import("Instance.zig");
+const transport = @import("transport.zig");
 
-pub const Template = @This();
+pub fn Template(comptime protocol: transport.Transport) type {
+    const Instance = @import("instance.zig").Instance(protocol);
 
-allocator: Allocator,
-io: Io,
+    return struct {
+        allocator: Allocator,
+        io: Io,
 
-source_path: []const u8,
-dest_path: []const u8,
+        source_path: []const u8,
+        dest_path: []const u8,
 
-pub const Error = error{
-UnsupportedSystem,
-TemplateFileNotFound,
-UnexpectedError
-} || Allocator.Error;
+        pub const Error = error{
+        UnsupportedSystem,
+        TemplateFileNotFound,
+        UnexpectedError
+    } || Allocator.Error;
 
 
-/// Creates sub dirs for data and sockets, main temperary dir must exist.
-pub fn init(allocator: Allocator, io: Io, source_path: []const u8, dest_path: []const u8) Error!Template {
-    assert(source_path.len > 0);
-    assert(dest_path.len > 0);
+        /// Creates sub dirs for data and sockets, main temperary dir must exist.
+        pub fn init(allocator: Allocator, io: Io, source_path: []const u8, dest_path: []const u8) Error!@This() {
+            assert(source_path.len > 0);
+            assert(dest_path.len > 0);
 
-    if (!is_darwin and !is_linux) {
-        return Error.UnsupportedSystem;
-    }
+            if (!is_darwin and !is_linux) {
+                return Error.UnsupportedSystem;
+            }
 
-    var cwd = Dir.cwd();
-    var file = cwd.openFile(io, source_path, .{
-        .mode = .read_only
-    }) catch |err| return switch (err) {
-        Dir.OpenError.FileNotFound => Error.TemplateFileNotFound,
-        else => Error.UnexpectedError,
+            var cwd = Dir.cwd();
+            var file = cwd.openFile(io, source_path, .{
+                .mode = .read_only
+            }) catch |err| return switch (err) {
+                Dir.OpenError.FileNotFound => Error.TemplateFileNotFound,
+                else => Error.UnexpectedError,
+            };
+            file.close(io);
+
+            return .{
+                .allocator = allocator,
+                .io = io,
+                .source_path = try allocator.dupe(u8, source_path),
+                .dest_path = try allocator.dupe(u8, dest_path),
+            };
+        }
+
+        pub fn deinit(t: *@This()) void {
+            t.allocator.free(t.source_path);
+            t.allocator.free(t.dest_path);
+        }
+
+        pub const SpawnError = Instance.Error;
+
+        pub fn spawn(self: *@This(), opts: Instance.Options) SpawnError!*Instance {
+            return try Instance.init(
+            self.allocator,
+            self.io, 
+            self.source_path,
+            self.dest_path,
+            opts
+        );
+        }
     };
-    file.close(io);
-
-    return .{
-        .allocator = allocator,
-        .io = io,
-        .source_path = try allocator.dupe(u8, source_path),
-        .dest_path = try allocator.dupe(u8, dest_path),
-    };
-}
-
-pub fn deinit(t: *Template) void {
-    t.allocator.free(t.source_path);
-    t.allocator.free(t.dest_path);
-}
-
-pub const SpawnError = Instance.Error;
-
-pub fn spawn(self: *@This(), opts: Instance.Options) SpawnError!*Instance {
-    return try Instance.init(
-    self.allocator,
-    self.io, 
-    self.source_path,
-    self.dest_path,
-    opts
-    );
 }
 
 const testing = std.testing;
@@ -78,13 +82,15 @@ test "Template: init" {
     const allocator = testing.allocator;
     const io = testing.io;
 
+    const UnixTemplate = Template(.unix);
+
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
-    var template = try Template.init(allocator, io, "./test/postgres/template.db", dest_path);
+    var template = try UnixTemplate.init(allocator, io, "./test/postgres/template.db", dest_path);
     defer template.deinit();
 }
 
@@ -92,13 +98,15 @@ test "Template: spawn" {
     const allocator = testing.allocator;
     const io = testing.io;
 
+    const UnixTemplate = Template(.unix);
+
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
-    var template = try Template.init(allocator, io, "./test/postgres/template.db", dest_path);
+    var template = try UnixTemplate.init(allocator, io, "./test/postgres/template.db", dest_path);
     defer template.deinit();
 
     const instance = try template.spawn(.{});
@@ -109,50 +117,54 @@ test "Template: spawn and kill (socket)" {
     const allocator = testing.allocator;
     const io = testing.io;
 
+    const UnixTemplate = Template(.unix);
+
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
-    var template = try Template.init(allocator, io, "./test/postgres/template.db", dest_path);
+    var template = try UnixTemplate.init(allocator, io, "./test/postgres/template.db", dest_path);
     defer template.deinit();
 
     const instance = try template.spawn(.{});
     defer instance.deinit();
 
-    const socket_path = try Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator);
-    defer allocator.free(socket_path);
+    const unix_path = try Dir.cwd().realPathFileAlloc(io, instance.endpoint.unix_path, allocator);
+    defer allocator.free(unix_path);
 
-    try createTable(allocator, io, socket_path, "");
-    try insertRow(allocator, io, socket_path, "");
+    try createTable(allocator, io, unix_path, "");
+    try insertRow(allocator, io, unix_path, "");
 
-    const count = try selectCount(allocator, io, socket_path, "");
+    const count = try selectCount(allocator, io, unix_path, "");
     defer allocator.free(count);
 
     try testing.expectEqualSlices(u8, "1\n", count);
 
     try instance.kill(.TERM);
-    try testing.expectError(error.PsqlExecutionFailed, insertRow(allocator, io, socket_path, ""));
+    try testing.expectError(error.PsqlExecutionFailed, insertRow(allocator, io, unix_path, ""));
 }
 
 test "Template: spawn and kill (tcp)" {
     const allocator = testing.allocator;
     const io = testing.io;
 
+    const TcpTemplate = Template(.tcp);
+
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
-    var template = try Template.init(allocator, io, "./test/postgres/template.db", dest_path);
+    var template = try TcpTemplate.init(allocator, io, "./test/postgres/template.db", dest_path);
     defer template.deinit();
 
-    const instance = try template.spawn(.{ .protocol = .tcp });
+    const instance = try template.spawn(.{});
     defer instance.deinit();
 
-    const port = try allocator.print("{d}", .{ instance.port });
+    const port = try allocator.print("{d}", .{ instance.endpoint.port });
     defer allocator.free(port);
 
     try createTable(allocator, io, "127.0.0.1", port);
@@ -171,13 +183,15 @@ test "Template: spawn multiple processes" {
     const allocator = testing.allocator;
     const io = testing.io;
 
+    const UnixTemplate = Template(.unix);
+
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
-    var template = try Template.init(allocator, io, "./test/postgres/template.db", dest_path);
+    var template = try UnixTemplate.init(allocator, io, "./test/postgres/template.db", dest_path);
     defer template.deinit();
 
     const instance_1 = try template.spawn(.{});

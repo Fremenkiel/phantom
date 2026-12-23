@@ -13,10 +13,10 @@ pub fn main(init: std.process.Init) !void {
     var instance = try phantom.PostgresInstance.init(allocator, io, "./test/postgres/template.db", "/tmp", .{ .log_level = .err });
     defer instance.deinit();
 
-    const socket_path = try Io.Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator);
-    defer allocator.free(socket_path);
+    const unix_path = try Io.Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator);
+    defer allocator.free(unix_path);
 
-    try createTable(allocator, io, socket_path);
+    try createTable(allocator, io, unix_path);
 
     var kill_time: i64 = 0;
     var spawn_time: i64 = 0;
@@ -36,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
 
         now = Io.Clock.real.now(io);
 
-        try insertRow(allocator, io, socket_path);
+        try insertRow(allocator, io, unix_path);
 
         const current_insert_time = now.untilNow(io, .real).toMilliseconds();
 

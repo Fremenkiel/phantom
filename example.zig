@@ -6,7 +6,7 @@ const fmt = std.fmt;
 const phantom = @import("phantom");
 
 pub fn runPostgresInstance(allocator: Allocator, io: Io) !void {
-    var template = try phantom.PostgresTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp");
+    var template = try phantom.PostgresUnixTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp");
     defer template.deinit();
 
     const instance = try template.spawn(.{ .log_level = .err });
@@ -15,7 +15,7 @@ pub fn runPostgresInstance(allocator: Allocator, io: Io) !void {
     {
         var argv = [_][]const u8{
             "psql",
-            "-h", instance.socket_path,
+            "-h", instance.endpoint.unix_path,
             "-U", "postgres",
             "-q", "-t", "-A", // Formatting
             "-c", "CREATE TABLE users(id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR(255) NOT NULL);",
@@ -38,7 +38,7 @@ pub fn runPostgresInstance(allocator: Allocator, io: Io) !void {
     {
         var argv = [_][]const u8{
             "psql",
-            "-h", instance.socket_path,
+            "-h", instance.endpoint.unix_path,
             "-U", "postgres",
             "-q", "-t", "-A", // Formatting
             "-c", "INSERT INTO users (name) VALUES ('kevin');",
@@ -66,7 +66,7 @@ pub fn runClickhouseInstance(allocator: Allocator, io: Io) !void {
     const instance = try template.spawn(.{ .log_level = .err });
     defer instance.deinit();
 
-    const port = try allocator.print("{d}", .{ instance.port });
+    const port = try allocator.print("{d}", .{ instance.endpoint.port });
     defer allocator.free(port);
 
     {

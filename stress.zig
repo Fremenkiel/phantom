@@ -42,7 +42,7 @@ const count_query = "SELECT COUNT(id) FROM users;";
 
 fn query(comptime backend: Backend, instance: *backend.Instance(), sql: []const u8) ![]u8 {
     const endpoint = switch (backend) {
-        .postgres => try std.Io.Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator),
+        .postgres => try std.Io.Dir.cwd().realPathFileAlloc(io, instance.endpoint.unix_path, allocator),
         .clickhouse => try allocator.print("{d}", .{instance.port}),
     };
     defer allocator.free(endpoint);

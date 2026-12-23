@@ -11,7 +11,7 @@ The lib allows you to test dropouts, by killing the database process and startin
 
 ```zig
 // stores source and dest paths, dest dir must exist
-var template = try phantom.PostgresTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp");
+var template = try phantom.PostgresUnixTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp");
 // frees template paths, instances are cleaned up separately
 defer template.deinit();
 
@@ -24,7 +24,7 @@ defer instance.deinit();
 
 // socket to be used as host
 // i.e. psql -h {host} -U postgres
-const host = instance.socket_path;
+const host = instance.endpoint.unix_path;
 
 // blocking until terminated
 try instance.kill(.TERM);
@@ -50,14 +50,14 @@ defer instance.deinit();
 
 // native tcp port to be used with localhost
 // i.e. clickhouse client --host localhost --port {port}
-const port = instance.port;
+const port = instance.endpoint.port;
 
 // blocking until terminated
 try instance.kill(.TERM);
 
 // starts new process using same data source, Memory engine rows do not survive a restart
 try instance.spawn();
-// read instance.port again after restart, as the port may change
+// read instance.endpoint.port again after restart, as the port may change
 ```
 
 # Setup and testing

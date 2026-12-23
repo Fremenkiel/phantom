@@ -1,10 +1,13 @@
 const std = @import("std");
 
-pub const Instance = @import("Instance.zig");
-pub const Template = @import("Template.zig");
+const template = @import("template.zig");
+
+pub const Template = template.Template; 
 
 const testing = std.testing;
 
 test {
     testing.refAllDecls(@This());
+
+    _ = @import("instance.zig");
 }

@@ -16,7 +16,9 @@ const assert = std.debug.assert;
 
 const reflink = @import("../filesystem/reflink.zig");
 const port_allocator = @import("../port_allocator.zig");
+const transport = @import("transport.zig");
 
+const LogMessage = @import("LogMessage.zig");
 const TmpDir = @import("../filesystem/TmpDir.zig");
 
 const ready_timeout_ms = 1_000;
@@ -24,432 +26,362 @@ const ready_timeout_ms = 1_000;
 const pg_ready_str = "database system is ready to accept connections";
 const log_fmt = "[pg] {s} {s} [{s}]: {s}";
 
-pub const Instance = @This();
+pub fn Instance(comptime protocol: transport.Transport) type {
+    return struct {
+        const Status = enum(u8) {
+            Initialized,
+            Running,
+            Stopped,
+            Terminated,
+            Failed
+        };
 
-const Status = enum(u8) {
-    Initialized,
-    Running,
-    Stopped,
-    Terminated,
-    Failed
-};
+        pub const Options = struct { 
+            log_level: log.Level = .info,
+        };
 
-pub const Protocol = enum(u8) {
-    socket,
-    tcp
-};
+        allocator: Allocator,
+        io: Io,
 
-pub const Options = struct { 
-    log_level: log.Level = .info,
-    protocol: Protocol = .socket, 
-};
+        log_level: log.Level,
 
-allocator: Allocator,
-io: Io,
+        child: ?process.Child = null,
+        mutex: Io.Mutex = .init,
 
-log_level: log.Level,
-protocol: Protocol,
+        ready_event: Io.Event = .unset,
+        exited_event: Io.Event = .unset,
 
-child: ?process.Child = null,
-mutex: Io.Mutex = .init,
+        sub_dir: TmpDir,
+        data_path: []const u8,
 
-ready_event: Io.Event = .unset,
-exited_event: Io.Event = .unset,
-
-sub_dir: TmpDir,
-data_path: []const u8,
-socket_path: []const u8,
-port: u16,
-
-status: Status,
-term_result: ?process.Child.Term = null,
-wait_err: ?process.Child.WaitError = null,
-
-stderr_future: ?Io.Future(void) = null,
-monitor_future: ?Io.Future(void) = null,
-
-pub const Error = error{
-CreateDirError,
-FileCopyError,
-SockCreateError,
-} || Allocator.Error || SpawnError;
-
-
-/// Creates sub dirs for data and sockets, main temperary dir must exist.
-pub fn init(allocator: Allocator, io: Io, source_path: []const u8, dest_path: []const u8, options: Options) Error!*Instance {
-    const instance = try allocator.create(Instance);
-    errdefer allocator.destroy(instance);
-
-    const cwd = Dir.cwd();
-
-    var sub_dir = TmpDir.init(io, dest_path) catch { return Error.CreateDirError; };
-    errdefer sub_dir.deinit();
-
-    reflink.clone(cwd, source_path, sub_dir.dir, "data", io) catch { return Error.FileCopyError; };
-
-    const data_path = try allocator.print("{s}/{s}/data", .{ dest_path, sub_dir.sub_path });
-    errdefer allocator.free(data_path);
-
-    const socket_path = if (options.protocol == .socket) try allocator.print("{s}/sock", .{ data_path }) else undefined;
-    errdefer if (options.protocol == .socket) allocator.free(socket_path);
-
-    sub_dir.dir.createDir(io, "data/sock", .default_dir ) catch return Error.SockCreateError;
-
-    instance.* = .{
-        .allocator = allocator,
-        .io = io,
-        .sub_dir = sub_dir,
-        .data_path = data_path,
-        .socket_path = socket_path,
-        .port = undefined,
-        .status = .Initialized,
-        .log_level = options.log_level,
-        .protocol = options.protocol,
-    };
-
-    try instance.spawn();
-
-    return instance;
-}
-
-pub fn deinit(i: *Instance) void {
-    if (i.status == .Running) 
-        i.kill(.TERM) catch |err| if (err != KillError.ProcessNotFound) @panic("unable to kill process");
-
-    i.status = .Stopped;
-
-    if (i.stderr_future) |*stderr_future| {
-        stderr_future.cancel(i.io);
-        i.stderr_future = null;
-    }
-
-    if (i.monitor_future) |*monitor_future| {
-        monitor_future.cancel(i.io);
-        i.monitor_future = null;
-    }
-
-    i.allocator.free(i.data_path);
-
-    if (i.protocol == .socket) i.allocator.free(i.socket_path);
-
-    i.sub_dir.deinit();
-
-    i.allocator.destroy(i);
-}
-
-pub const SpawnError = error{
-ProcessAlreadyExist,
-UnexpectedStatus,
-UnexpectedError,
-} || process.SpawnError || Io.ConcurrentError || WaitUntilReadyError || port_allocator.GetFreePortError;
-
-pub fn spawn(i: *Instance) SpawnError!void {
-    if (i.child != null) return error.ProcessAlreadyExist;
-    if (i.status == .Running) return error.UnexpectedStatus;
-
-    switch (i.protocol) {
-        .socket => try i.spawnSocket(),
-        .tcp => try i.spawnTcp(),
-    }
-}
-
-fn spawnSocket(i: *Instance) SpawnError!void {
-    try i.spawnProcess(&.{
-        "postgres",
-        "-D", i.data_path,
-        "-k", "./sock",
-        "-c", "listen_addresses=",
-    });
-}
-
-fn spawnTcp(i: *Instance) SpawnError!void {
-    try port_allocator.mutex.lock(i.io);
-    defer port_allocator.mutex.unlock(i.io);
-
-    i.port = try port_allocator.getFreePort(i.io);
-
-    const port_str = try i.allocator.print("{d}", .{i.port});
-    defer i.allocator.free(port_str);
-
-    try i.spawnProcess(&.{
-        "postgres",
-        "-D", i.data_path,
-        "-h", "127.0.0.1",
-        "-k", "",
-        "-p", port_str,
-    });
-}
-
-fn spawnProcess(
-    i: *Instance,
-    argv: []const []const u8,
-) SpawnError!void {
-    i.child = try process.spawn(i.io, .{
-        .argv = argv,
-        .stdout = .ignore,
-        .stderr = .pipe,
-    });
-
-    i.status = .Running;
-    errdefer i.status = .Failed;
-
-    i.term_result = null;
-    i.wait_err = null;
-
-    i.ready_event.reset();
-    i.exited_event.reset();
-
-    i.stderr_future = try i.io.concurrent(drainStderr, .{i});
-    errdefer i.stderr_future.?.cancel(i.io);
-
-    i.monitor_future = try i.io.concurrent(monitorLoop, .{i});
-    errdefer i.monitor_future.?.cancel(i.io);
-
-    try i.waitUntilReady();
-}
-
-fn drainStderr(i: *Instance) void {
-    if (i.child == null) return;
-
-    var buffer: [1024]u8 = undefined;
-    var reader = i.child.?.stderr.?.reader(i.io, &buffer);
-    var r = &reader.interface;
-
-    while (true) {
-        if (i.exited_event.isSet()) break;
-
-        const maybe_line = r.takeDelimiter('\n') catch |err| switch (err) {
-            error.StreamTooLong => {
-                _ = r.discardDelimiterInclusive('\n') catch break;
-                continue;
+        endpoint: switch (protocol) {
+            .tcp => struct {
+                port: u16,
             },
-            else => break,
-        };
+            .unix => struct {
+                unix_path: []const u8,
+            },
+        },
 
-        const line = maybe_line orelse break;
-        if (line.len == 0) continue;
+        status: Status,
+        term_result: ?process.Child.Term = null,
+        wait_err: ?process.Child.WaitError = null,
 
-        // ensure fatal entries are logged to the user
-        const msg = parseLoggedMessage(line) catch |err| {
-            log.err("parse failed: {t}", .{err});
-            break;
-        };
+        stderr_future: ?Io.Future(void) = null,
+        monitor_future: ?Io.Future(void) = null,
 
-        const log_args = .{ msg.timestamp, msg.timezone, msg.pid, msg.message };
+        pub const Error = error{
+        CreateDirError,
+        FileCopyError,
+        SockCreateError,
+    } || Allocator.Error || SpawnError;
 
-        switch (msg.severity) {
-            .debug => if (i.log_level == .debug) log.debug(log_fmt, log_args),
-            .info => if (i.log_level == .info or i.log_level == .debug) log.info(log_fmt, log_args),
-            .warn => if (i.log_level != .err) log.warn(log_fmt, log_args),
-            .err => log.err(log_fmt, log_args),
+
+        /// Creates sub dirs for data and sockets, main temperary dir must exist.
+        pub fn init(allocator: Allocator, io: Io, source_path: []const u8, dest_path: []const u8, options: Options) Error!*@This() {
+            const instance = try allocator.create(@This());
+            errdefer allocator.destroy(instance);
+
+            const cwd = Dir.cwd();
+
+            var sub_dir = TmpDir.init(io, dest_path) catch { return Error.CreateDirError; };
+            errdefer sub_dir.deinit();
+
+            reflink.clone(cwd, source_path, sub_dir.dir, "data", io) catch { return Error.FileCopyError; };
+
+            const data_path = try allocator.print("{s}/{s}/data", .{ dest_path, sub_dir.sub_path });
+            errdefer allocator.free(data_path);
+
+            instance.* = .{
+                .allocator = allocator,
+                .io = io,
+                .sub_dir = sub_dir,
+                .data_path = data_path,
+                .endpoint = undefined,
+                .status = .Initialized,
+                .log_level = options.log_level,
+            };
+
+            if (protocol == .unix) {
+                const unix_path = try allocator.print("{s}/sock", .{ data_path });
+                errdefer allocator.free(unix_path);
+
+                sub_dir.dir.createDir(io, "data/sock", .default_dir ) catch return Error.SockCreateError;
+
+                instance.endpoint.unix_path = unix_path;
+            }
+
+            try instance.spawn();
+
+            return instance;
         }
 
-        if (!i.ready_event.isSet()) {
-            if (std.mem.indexOf(u8, line, pg_ready_str) != null) {
-                i.ready_event.set(i.io);
+        pub fn deinit(i: *@This()) void {
+            if (i.status == .Running) 
+            i.kill(.TERM) catch |err| if (err != KillError.ProcessNotFound) @panic("unable to kill process");
+
+            i.status = .Stopped;
+
+            if (i.stderr_future) |*stderr_future| {
+                stderr_future.cancel(i.io);
+                i.stderr_future = null;
+            }
+
+            if (i.monitor_future) |*monitor_future| {
+                monitor_future.cancel(i.io);
+                i.monitor_future = null;
+            }
+
+            i.allocator.free(i.data_path);
+
+            if (protocol == .unix) i.allocator.free(i.endpoint.unix_path);
+
+            i.sub_dir.deinit();
+
+            i.allocator.destroy(i);
+        }
+
+        pub const SpawnError = error{
+        ProcessAlreadyExist,
+        UnexpectedStatus,
+        UnexpectedError,
+    } || process.SpawnError || Io.ConcurrentError || WaitUntilReadyError || port_allocator.GetFreePortError;
+
+        pub fn spawn(i: *@This()) SpawnError!void {
+            if (i.child != null) return error.ProcessAlreadyExist;
+            if (i.status == .Running) return error.UnexpectedStatus;
+
+            switch (protocol) {
+                .unix => try i.spawnSocket(),
+                .tcp => try i.spawnTcp(),
             }
         }
-    }
-}
 
-fn monitorLoop(i: *Instance) void {
-    if (i.child == null) return;
-    const term_or_err = i.child.?.wait(i.io);
+        fn spawnSocket(i: *@This()) SpawnError!void {
+            try i.spawnProcess(&.{
+                "postgres",
+                "-D", i.data_path,
+                "-k", "./sock",
+                "-c", "listen_addresses=",
+            });
+        }
 
-    i.mutex.lockUncancelable(i.io);
-    defer i.mutex.unlock(i.io);
+        fn spawnTcp(i: *@This()) SpawnError!void {
+            try port_allocator.mutex.lock(i.io);
+            defer port_allocator.mutex.unlock(i.io);
 
-    if (term_or_err) |term| {
-        i.status = .Terminated;
-        i.term_result = term;
-    } else |err| {
-        i.status = .Failed;
-        i.wait_err = err;
-    }
+            i.endpoint.port = try port_allocator.getFreePort(i.io);
 
-    i.exited_event.set(i.io);
-    i.ready_event.set(i.io);
-}
+            const port_str = try i.allocator.print("{d}", .{i.endpoint.port});
+            defer i.allocator.free(port_str);
 
-pub const WaitUntilReadyError = error{
-ReadinessTimeout,
-} || CheckHealthError || Io.Cancelable;
+            try i.spawnProcess(&.{
+                "postgres",
+                "-D", i.data_path,
+                "-h", "127.0.0.1",
+                "-k", "",
+                "-p", port_str,
+            });
+        }
 
-fn waitUntilReady(i: *Instance) WaitUntilReadyError!void {
-    if (i.child == null) return WaitUntilReadyError.ProcessNotRunning;
+        fn spawnProcess(
+        i: *@This(),
+        argv: []const []const u8,
+    ) SpawnError!void {
+            i.child = try process.spawn(i.io, .{
+                .argv = argv,
+                .stdout = .ignore,
+                .stderr = .pipe,
+            });
 
-    const Result = union(enum) {
-        ready: Io.Cancelable!void,
-        timeout: Io.Cancelable!void,
+            i.status = .Running;
+            errdefer i.status = .Failed;
+
+            i.term_result = null;
+            i.wait_err = null;
+
+            i.ready_event.reset();
+            i.exited_event.reset();
+
+            i.stderr_future = try i.io.concurrent(drainStderr, .{i});
+            errdefer i.stderr_future.?.cancel(i.io);
+
+            i.monitor_future = try i.io.concurrent(monitorLoop, .{i});
+            errdefer i.monitor_future.?.cancel(i.io);
+
+            try i.waitUntilReady();
+        }
+
+        fn drainStderr(i: *@This()) void {
+            if (i.child == null) return;
+
+            var buffer: [1024]u8 = undefined;
+            var reader = i.child.?.stderr.?.reader(i.io, &buffer);
+            var r = &reader.interface;
+
+            while (true) {
+                if (i.exited_event.isSet()) break;
+
+                const maybe_line = r.takeDelimiter('\n') catch |err| switch (err) {
+                    error.StreamTooLong => {
+                        _ = r.discardDelimiterInclusive('\n') catch break;
+                        continue;
+                    },
+                    else => break,
+                };
+
+                const line = maybe_line orelse break;
+                if (line.len == 0) continue;
+
+                // ensure fatal entries are logged to the user
+                const msg = LogMessage.parse(line) catch |err| {
+                    log.err("parse failed: {t}", .{err});
+                    break;
+                };
+
+                const log_args = .{ msg.timestamp, msg.timezone, msg.pid, msg.message };
+
+                switch (msg.severity) {
+                    .debug => if (i.log_level == .debug) log.debug(log_fmt, log_args),
+                    .info => if (i.log_level == .info or i.log_level == .debug) log.info(log_fmt, log_args),
+                    .warn => if (i.log_level != .err) log.warn(log_fmt, log_args),
+                    .err => log.err(log_fmt, log_args),
+                }
+
+                if (!i.ready_event.isSet()) {
+                    if (std.mem.indexOf(u8, line, pg_ready_str) != null) {
+                        i.ready_event.set(i.io);
+                    }
+                }
+            }
+        }
+
+        fn monitorLoop(i: *@This()) void {
+            if (i.child == null) return;
+            const term_or_err = i.child.?.wait(i.io);
+
+            i.mutex.lockUncancelable(i.io);
+            defer i.mutex.unlock(i.io);
+
+            if (term_or_err) |term| {
+                i.status = .Terminated;
+                i.term_result = term;
+            } else |err| {
+                i.status = .Failed;
+                i.wait_err = err;
+            }
+
+            i.exited_event.set(i.io);
+            i.ready_event.set(i.io);
+        }
+
+        pub const WaitUntilReadyError = error{
+        ReadinessTimeout,
+    } || CheckHealthError || Io.Cancelable;
+
+        fn waitUntilReady(i: *@This()) WaitUntilReadyError!void {
+            if (i.child == null) return WaitUntilReadyError.ProcessNotRunning;
+
+            const Result = union(enum) {
+                ready: Io.Cancelable!void,
+                timeout: Io.Cancelable!void,
+            };
+
+            var results: [2]Result = undefined;
+            var select = Io.Select(Result).init(i.io, &results);
+
+            defer select.cancelDiscard();
+
+            select.async(.ready, Io.Event.wait, .{ &i.ready_event, i.io });
+            select.async(.timeout, Io.sleep, .{ i.io, Io.Duration.fromMilliseconds(ready_timeout_ms), .awake });
+
+            const result = try select.await();
+
+            switch (result) {
+                .ready => |read_result| {
+                    try read_result;
+                },
+                .timeout => |sleep_result| {
+                    try sleep_result;
+                    return WaitUntilReadyError.ReadinessTimeout;
+                },
+            }
+
+            try i.checkHealth();
+        }
+
+        pub const CheckHealthError = error{
+        ExitedUnexpectedly,
+        Crashed,
+        AbnormalTermination,
+        ProcessNotRunning,
+        ProcessNotReady
+    } || process.Child.WaitError;
+
+        pub fn checkHealth(i: *@This()) CheckHealthError!void {
+            if (i.child == null) return CheckHealthError.ProcessNotRunning;
+
+            if (!i.ready_event.isSet()) return CheckHealthError.ProcessNotReady;
+
+            try i.mutex.lock(i.io);
+            defer i.mutex.unlock(i.io);
+
+            if (i.status == .Stopped) return;
+            if (i.wait_err) |err| return err;
+
+            if (i.term_result) |term| {
+                switch (term) {
+                    .exited => |code| {
+                        log.err("Postgres exited unexpectedly with code {d}", .{code});
+                        return CheckHealthError.ExitedUnexpectedly;
+                    },
+                    .signal => |sig| {
+                        log.err("Postgres crashed with signal {d}", .{sig});
+                        return CheckHealthError.Crashed;
+                    },
+                    else => return CheckHealthError.AbnormalTermination,
+                }
+            }
+        }
+
+        pub const KillError = error{
+        ProcessNotFound,
+        ProcessNotRunning,
+        PermissionDenied,
+        AccessDenied,
+        Canceled,
+        UnexpectedError,
     };
 
-    var results: [2]Result = undefined;
-    var select = Io.Select(Result).init(i.io, &results);
+        pub fn kill(i: *@This(), sig: posix.SIG) KillError!void {
+            if (i.child == null) return KillError.ProcessNotRunning;
+            if (i.child.?.id == null) return KillError.ProcessNotRunning;
 
-    defer select.cancelDiscard();
+        {
+                i.mutex.lockUncancelable(i.io);
+                defer i.mutex.unlock(i.io);
 
-    select.async(.ready, Io.Event.wait, .{ &i.ready_event, i.io });
-    select.async(.timeout, Io.sleep, .{ i.io, Io.Duration.fromMilliseconds(ready_timeout_ms), .awake });
+                if (i.status == .Running)  {
+                    posix.kill(i.child.?.id.?, sig) catch |err| return switch (err) {
+                        posix.KillError.PermissionDenied => KillError.PermissionDenied,
+                        posix.KillError.ProcessNotFound => KillError.ProcessNotFound,
+                        else => KillError.UnexpectedError,
+                    };
+                }
+            }
 
-    const result = try select.await();
+            if (i.monitor_future) |*fut| {
+                fut.await(i.io);
+                i.monitor_future = null;
+            }
 
-    switch (result) {
-        .ready => |read_result| {
-            try read_result;
-        },
-        .timeout => |sleep_result| {
-            try sleep_result;
-            return WaitUntilReadyError.ReadinessTimeout;
-        },
-    }
+            if (i.stderr_future) |*fut| {
+                fut.await(i.io);
+                i.stderr_future = null;
+            }
 
-    try i.checkHealth();
-}
-
-pub const CheckHealthError = error{
-ExitedUnexpectedly,
-Crashed,
-AbnormalTermination,
-ProcessNotRunning,
-ProcessNotReady
-} || process.Child.WaitError;
-
-pub fn checkHealth(i: *Instance) CheckHealthError!void {
-    if (i.child == null) return CheckHealthError.ProcessNotRunning;
-
-    if (!i.ready_event.isSet()) return CheckHealthError.ProcessNotReady;
-
-    try i.mutex.lock(i.io);
-    defer i.mutex.unlock(i.io);
-
-    if (i.status == .Stopped) return;
-    if (i.wait_err) |err| return err;
-
-    if (i.term_result) |term| {
-        switch (term) {
-            .exited => |code| {
-                log.err("Postgres exited unexpectedly with code {d}", .{code});
-                return CheckHealthError.ExitedUnexpectedly;
-            },
-            .signal => |sig| {
-                log.err("Postgres crashed with signal {d}", .{sig});
-                return CheckHealthError.Crashed;
-            },
-            else => return CheckHealthError.AbnormalTermination,
+            i.child = null;
         }
-    }
-}
-
-pub const KillError = error{
-ProcessNotFound,
-ProcessNotRunning,
-PermissionDenied,
-AccessDenied,
-Canceled,
-UnexpectedError,
-};
-
-pub fn kill(i: *Instance, sig: posix.SIG) KillError!void {
-    if (i.child == null) return KillError.ProcessNotRunning;
-    if (i.child.?.id == null) return KillError.ProcessNotRunning;
-
-    {
-        i.mutex.lockUncancelable(i.io);
-        defer i.mutex.unlock(i.io);
-
-        if (i.status == .Running)  {
-            posix.kill(i.child.?.id.?, sig) catch |err| return switch (err) {
-                posix.KillError.PermissionDenied => KillError.PermissionDenied,
-                posix.KillError.ProcessNotFound => KillError.ProcessNotFound,
-                else => KillError.UnexpectedError,
-            };
-        }
-    }
-
-    if (i.monitor_future) |*fut| {
-        fut.await(i.io);
-        i.monitor_future = null;
-    }
-
-    if (i.stderr_future) |*fut| {
-        fut.await(i.io);
-        i.stderr_future = null;
-    }
-
-    i.child = null;
-}
-
-const LogMessage = struct {
-    timestamp: []const u8,
-    timezone: []const u8,
-    pid: []const u8,
-    severity: log.Level,
-    message: []const u8
-};
-
-const ParseLoggedMessageError = error{
-InvalidSeverity,
-} || Reader.DelimiterError;
-
-// assuming standard logging prefix ('%m [%p] ').
-// 2026-11-13 04:07:13.091 UTC [31011] FATAL:  empty password returned by client
-fn parseLoggedMessage(line: []const u8) ParseLoggedMessageError!LogMessage {
-    assert(line.len > 0);
-
-    var reader = Io.Reader.fixed(line);
-    const timestamp = try reader.take(23);
-
-    // discard space
-    _ = try reader.take(1);
-
-    const timezone = try reader.takeDelimiterExclusive(' ');
-
-    // discard space and left bracket
-    _ = try reader.take(2);
-
-    const pid = try reader.takeDelimiterExclusive(']');
-
-    // discard right bracket and space
-    _ = try reader.take(2);
-
-    const severity = try reader.takeDelimiterExclusive(':');
-    assert(severity.len > 0);
-
-    // discard colon 
-    _ = try reader.take(1);
-
-    while (true) {
-        const char = try reader.peekByte();
-        switch (char) {
-            '\t', ' ' => {},
-            else => break,
-        }
-
-        _ = try reader.takeByte();
-    }
-
-    const remaining = reader.end - reader.seek;
-
-    assert(remaining > 0);
-
-    const msg = try reader.take(remaining);
-
-    return LogMessage{
-        .timestamp = timestamp,
-        .timezone = timezone,
-        .pid = pid,
-        .severity = switch (severity[0]) {
-            'D' => .debug,  // debug
-            'I' => .info,   // information
-            'L' => .info,   // log
-            'W' => .warn,   // warning
-            'N' => .warn,   // notice
-            'E' => .err,    // error
-            'F' => .err,    // fatal
-            'P' => @panic(msg),
-            else => return ParseLoggedMessageError.InvalidSeverity,
-        },
-        .message = msg,
     };
 }
 
@@ -459,13 +391,15 @@ test "Instance: init" {
     const allocator = testing.allocator;
     const io = testing.io;
 
+    const UnixInstance = Instance(.unix);
+
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
-    var instance = try Instance.init(allocator, io, "./test/postgres/template.db", dest_path, .{});
+    var instance = try UnixInstance.init(allocator, io, "./test/postgres/template.db", dest_path, .{});
     defer instance.deinit();
 
     const cwd = Dir.cwd();
@@ -477,25 +411,27 @@ test "Instance: spawn and kill (socket)" {
     const allocator = testing.allocator;
     const io = testing.io;
 
+    const UnixInstance = Instance(.unix);
+
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
-    var instance = try Instance.init(allocator, io, "./test/postgres/template.db", dest_path, .{});
+    var instance = try UnixInstance.init(allocator, io, "./test/postgres/template.db", dest_path, .{});
     defer instance.deinit();
 
-    const socket_path = try Dir.cwd().realPathFileAlloc(io, instance.socket_path, allocator);
-    defer allocator.free(socket_path);
+    const unix_path = try Dir.cwd().realPathFileAlloc(io, instance.endpoint.unix_path, allocator);
+    defer allocator.free(unix_path);
 
-    try createTable(allocator, io, socket_path, "");
+    try createTable(allocator, io, unix_path, "");
 
     try instance.kill(.TERM);
     try instance.spawn();
-    try insertRow(allocator, io, socket_path, "");
+    try insertRow(allocator, io, unix_path, "");
 
-    const count = try selectCount(allocator, io, socket_path, "");
+    const count = try selectCount(allocator, io, unix_path, "");
     defer allocator.free(count);
 
     try testing.expectEqualSlices(u8, "1\n", count);
@@ -505,16 +441,18 @@ test "Instance: spawn and kill (tcp)" {
     const allocator = testing.allocator;
     const io = testing.io;
 
+    const TcpInstance = Instance(.tcp);
+
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
-    var instance = try Instance.init(allocator, io, "./test/postgres/template.db", dest_path, .{ .protocol = .tcp });
+    var instance = try TcpInstance.init(allocator, io, "./test/postgres/template.db", dest_path, .{});
     defer instance.deinit();
 
-    var port = try allocator.print("{d}", .{ instance.port });
+    var port = try allocator.print("{d}", .{ instance.endpoint.port });
     defer allocator.free(port);
 
     try createTable(allocator, io, "127.0.0.1", port);
@@ -524,7 +462,7 @@ test "Instance: spawn and kill (tcp)" {
 
     try instance.spawn();
 
-    port = try allocator.print("{d}", .{ instance.port });
+    port = try allocator.print("{d}", .{ instance.endpoint.port });
 
     try insertRow(allocator, io, "127.0.0.1", port);
 
@@ -538,17 +476,19 @@ test "Instance: spawn multiple processes" {
     const allocator = testing.allocator;
     const io = testing.io;
 
+    const UnixInstance = Instance(.unix);
+
     var tmp_dir = testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
     const dest_path = try allocator.print(".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
     defer allocator.free(dest_path);
 
-    var instance = try Instance.init(allocator, io, "./test/postgres/template.db", dest_path, .{});
+    var instance = try UnixInstance.init(allocator, io, "./test/postgres/template.db", dest_path, .{});
     defer instance.deinit();
 
     const err = instance.spawn();
-    try testing.expectError(SpawnError.ProcessAlreadyExist, err);
+    try testing.expectError(UnixInstance.SpawnError.ProcessAlreadyExist, err);
 }
 
 
@@ -633,7 +573,7 @@ test "Instance: parse logged message PANIC" {
     defer environ.deinit();
 
     if (environ.get(child_marker) != null) {
-        _ = try parseLoggedMessage("2026-11-13 06:26:57.867 EET [35362] PANIC:  " ++ message);
+        _ = try LogMessage.parse("2026-11-13 06:26:57.867 EET [35362] PANIC:  " ++ message);
         return error.ExpectedPanic;
     }
     try environ.put(child_marker, "1");
@@ -700,7 +640,7 @@ test "Instance: parse logged message" {
             inline for (.{ " ", "  ", "\t", " \t " }) |whitespace| {
                 const line = "2026-11-13 06:26:57.867 " ++ timezone ++ " [35362] " ++ level[0] ++ ":" ++ whitespace ++ "test message: with details";
 
-                const msg = try parseLoggedMessage(line);
+                const msg = try LogMessage.parse(line);
 
                 try testing.expectEqual(level[1], msg.severity);
                 try testing.expectEqualSlices(u8, "2026-11-13 06:26:57.867", msg.timestamp);
